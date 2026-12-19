@@ -209,23 +209,40 @@ module Querious
       end
 
       def initialize(@bytes : Bytes)
-        raise VariantError.new("Empty VariantMetadata buffer") if @bytes.size < 3
-        header = @bytes[0]
+        sz = @bytes.size
+        raise VariantError.new("Empty VariantMetadata buffer") if sz < 3
+        p = @bytes.to_unsafe
+        header = p[0]
         @version = header & 0x0F_u8
         unless @version == VERSION
           raise VariantError.new("Unsupported VariantMetadata version: #{@version}")
         end
         @sorted_strings = (header & 0x10_u8) != 0_u8
         @offset_size = (((header >> 6) & 0x03_u8) + 1).to_i32
-        @dictionary_size = BinaryUtil.read_uint_le(@bytes, 1, @offset_size).to_i32
-        @offsets_start = 1 + @offset_size
-        @data_start = @offsets_start + (@dictionary_size + 1) * @offset_size
-        if @data_start > @bytes.size
-          raise VariantError.new("Truncated VariantMetadata offsets table")
-        end
-        total_data = BinaryUtil.read_uint_le(@bytes, @offsets_start + @dictionary_size * @offset_size, @offset_size).to_i32
-        if @data_start + total_data > @bytes.size
-          raise VariantError.new("Truncated VariantMetadata string data")
+        if @offset_size == 1
+          dict_size = p[1].to_i32
+          @dictionary_size = dict_size
+          @offsets_start = 2
+          data_start = 3 + dict_size
+          @data_start = data_start
+          if data_start > sz
+            raise VariantError.new("Truncated VariantMetadata offsets table")
+          end
+          total_data = p[2 + dict_size].to_i32
+          if data_start + total_data > sz
+            raise VariantError.new("Truncated VariantMetadata string data")
+          end
+        else
+          @dictionary_size = BinaryUtil.read_uint_le(@bytes, 1, @offset_size).to_i32
+          @offsets_start = 1 + @offset_size
+          @data_start = @offsets_start + (@dictionary_size + 1) * @offset_size
+          if @data_start > sz
+            raise VariantError.new("Truncated VariantMetadata offsets table")
+          end
+          total_data = BinaryUtil.read_uint_le(@bytes, @offsets_start + @dictionary_size * @offset_size, @offset_size).to_i32
+          if @data_start + total_data > sz
+            raise VariantError.new("Truncated VariantMetadata string data")
+          end
         end
       end
 

@@ -210,6 +210,128 @@ describe Querious::Variant do
       expect_raises(JSON::ParseException) { Querious::Variant::VariantEncoder.encode_json(%({"a":01})) }
       expect_raises(JSON::ParseException) { Querious::Variant::VariantEncoder.encode_json(%({} trailing)) }
     end
+
+    it "serializes to RFC 8259 JSON across escapes, control chars, unicode, extreme ints/floats, all primitives, and >4 KiB buffer spill" do
+      # 1. All control characters 0x00..0x1F, quotes, backslashes at various SWAR offsets + unicode
+      ctrl_str = String.build do |io|
+        (0..0x1F).each { |c| io.write_byte(c.to_u8) }
+        io << "\"quote\"\\slash\\end"
+      end
+      unicode_str = "café_日本語_🚀_0123456789_é"
+      long_escaped = ("abcdefgh" * 10) + "\"\\\n\t\r\b\f\u0000\u001f" + ("ijklmnop" * 10) + "🚀"
+
+      esc_obj = Hash(String, Querious::Variant::VariantValue).new
+      esc_obj["ctrl"] = Querious::Variant::VariantValue.new(ctrl_str)
+      esc_obj["uni"] = Querious::Variant::VariantValue.new(unicode_str)
+      esc_obj["long_esc"] = Querious::Variant::VariantValue.new(long_escaped)
+      esc_obj["k\"\\n\t\u0001"] = Querious::Variant::VariantValue.new("val\"\\")
+      # Escape at every byte position 0..11 to exercise 8-byte SWAR, 4-byte SWAR, and scalar tail
+      (0..11).each do |pos|
+        s = ("a" * pos) + "\"" + ("b" * (12 - pos))
+        esc_obj["pos_%02d" % pos] = Querious::Variant::VariantValue.new(s)
+      end
+
+      m_esc, v_esc = Querious::Variant::VariantEncoder.encode(esc_obj)
+      ref_esc = Querious::Variant::VariantRef.new(m_esc, v_esc)
+      json_esc = ref_esc.to_json
+      json_esc.ascii_only?.should be_false
+      json_esc.size.should be < json_esc.bytesize
+      JSON.parse(json_esc)["ctrl"].as_s.should eq(ctrl_str)
+      JSON.parse(json_esc)["uni"].as_s.should eq(unicode_str)
+      JSON.parse(json_esc)["long_esc"].as_s.should eq(long_escaped)
+      JSON.parse(json_esc)["k\"\\n\t\u0001"].as_s.should eq("val\"\\")
+      (0..11).each do |pos|
+        JSON.parse(json_esc)["pos_%02d" % pos].as_s.should eq(("a" * pos) + "\"" + ("b" * (12 - pos)))
+      end
+
+      # Verify to_json(io) matches to_json byte-for-byte
+      io_out = IO::Memory.new
+      ref_esc.to_json(io_out)
+      io_out.to_s.should eq(json_esc)
+
+      # Verify byte-for-byte parity with JSON::Builder path (`write_json`)
+      jb_str = JSON.build { |jb| ref_esc.write_json(jb) }
+      json_esc.should eq(jb_str)
+
+      # 2. Extreme & boundary integers across Int8/16/32/64
+      [
+        Int8::MIN.to_i64, Int8::MAX.to_i64,
+        Int16::MIN.to_i64, Int16::MAX.to_i64,
+        Int32::MIN.to_i64, Int32::MAX.to_i64,
+        Int64::MIN, Int64::MAX,
+        0_i64, 1_i64, 9_i64, 10_i64, 99_i64, 100_i64, 999_i64, 1000_i64,
+        -1_i64, -9_i64, -10_i64, -99_i64, -100_i64, -999_i64, -1000_i64,
+      ].each do |n|
+        mn, vn = Querious::Variant::VariantEncoder.encode(n)
+        rn = Querious::Variant::VariantRef.new(mn, vn)
+        rn.to_json.should eq(n.to_s)
+      end
+
+      # 3. Floats: byte-for-byte parity with Crystal Float64#to_s + NaN/Inf -> null
+      [
+        0.0, -0.0, 1.5, -1.5, 100.0, 0.1, 0.2, 0.3, 0.0001, 0.00001, 0.0005, 0.00005,
+        1e14, 1e15, 1e16, -1e15, 3.141592653589793, -123456.789,
+        Float64::MAX, Float64::MIN, Float64::MIN_POSITIVE, 5e-324,
+      ].each do |f|
+        mf, vf = Querious::Variant::VariantEncoder.encode(f)
+        rf = Querious::Variant::VariantRef.new(mf, vf)
+        rf.to_json.should eq(f.to_s)
+      end
+      [Float64::NAN, Float64::INFINITY, -Float64::INFINITY].each do |nf|
+        mnf, vnf = Querious::Variant::VariantEncoder.encode(nf)
+        Querious::Variant::VariantRef.new(mnf, vnf).to_json.should eq("null")
+      end
+      mf32, vf32 = Querious::Variant::VariantEncoder.encode(2.25_f32)
+      Querious::Variant::VariantRef.new(mf32, vf32).to_json.should eq(2.25_f32.to_f64.to_s)
+
+      # 4. All remaining Variant primitives match JSON::Builder output byte-for-byte
+      rich = Hash(String, Querious::Variant::VariantValue).new
+      rich["null_v"] = Querious::Variant::VariantValue.new(nil)
+      rich["t"] = Querious::Variant::VariantValue.new(true)
+      rich["f"] = Querious::Variant::VariantValue.new(false)
+      rich["d4"] = Querious::Variant::VariantValue.new(Querious::Variant::VariantDecimal.new(12345_i128, 2_u8))
+      rich["d8"] = Querious::Variant::VariantValue.new(Querious::Variant::VariantDecimal.new(-9_876_543_210_123_i128, 4_u8))
+      rich["d16"] = Querious::Variant::VariantValue.new(Querious::Variant::VariantDecimal.new(123_456_789_012_345_678_901_234_i128, 6_u8))
+      rich["date"] = Querious::Variant::VariantValue.new(Querious::Variant::VariantDate.new(19_723))
+      rich["ts"] = Querious::Variant::VariantValue.new(Querious::Variant::VariantTimestamp.from_time(Time.utc(2025, 6, 15, 12, 30, 45, nanosecond: 123_456_000)))
+      rich["ntz"] = Querious::Variant::VariantValue.new(Querious::Variant::VariantTimestampNTZ.from_time(Time.utc(2025, 6, 15, 12, 30, 45, nanosecond: 654_321_000)))
+      rich["bin"] = Querious::Variant::VariantValue.new(Bytes[0xDE_u8, 0xAD_u8, 0xBE_u8, 0xEF_u8])
+      rich["arr"] = Querious::Variant::VariantValue.new([
+        Querious::Variant::VariantValue.new(1_i64),
+        Querious::Variant::VariantValue.new([] of Querious::Variant::VariantValue),
+        Querious::Variant::VariantValue.new({} of String => Querious::Variant::VariantValue),
+      ])
+      mr, vr = Querious::Variant::VariantEncoder.encode(rich)
+      rr = Querious::Variant::VariantRef.new(mr, vr)
+      rr.to_json.should eq(JSON.build { |jb| rr.write_json(jb) })
+
+      # 5. Large >4 KiB Variant spilling stack buffer cleanly to off-GC heap buffer
+      large_json = JSON.build do |jb|
+        jb.object do
+          jb.field "items" do
+            jb.array do
+              200.times do |i|
+                jb.object do
+                  jb.field "id", i
+                  jb.field "msg", "row_#{i}_\"escaped\"_\\path\\_é_🚀_" + ("x" * 40)
+                  jb.field "score", i.to_f64 * 0.125 + 0.5
+                end
+              end
+            end
+          end
+        end
+      end
+      large_json.bytesize.should be > 16_000
+      ml, vl = Querious::Variant::VariantEncoder.encode_json(large_json)
+      rl = Querious::Variant::VariantRef.new(ml, vl)
+      out_large = rl.to_json
+      out_large.bytesize.should be > 16_000
+      JSON.parse(out_large).should eq(JSON.parse(large_json))
+
+      io_large = IO::Memory.new
+      rl.to_json(io_large)
+      io_large.to_s.should eq(out_large)
+    end
   end
 
   describe "VariantShredder & ShreddedVariantColumn" do

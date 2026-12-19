@@ -423,143 +423,858 @@ module Querious
       end
 
       # Serializes this `VariantRef` to canonical JSON directly from binary bytes
-      # with zero intermediate `String` allocations for field names or string values.
+      # using a 4 KiB stack-buffered fast path (spilling cleanly to an off-GC
+      # heap buffer for larger payloads), SWAR 8-byte string scanning/copying,
+      # lookup-table integer formatting, and direct Dragonbox float formatting.
       def to_json : String
-        est = Math.max(64, (@end_offset - @offset) * 2)
-        String.build(est) { |io| write_json_direct(io) }
+        stack = uninitialized StaticArray(UInt8, 4096)
+        writer = VariantJsonWriter.new(stack.to_unsafe, 4096, @metadata, @value)
+        begin
+          writer.write_value(@offset, @end_offset)
+          writer.to_string
+        ensure
+          writer.release
+        end
       end
 
       def to_json(io : IO) : Nil
-        write_json_direct(io)
-      end
-
-      private def write_json_escaped_bytes(io : IO, bytes : Bytes) : Nil
-        io << '"'
-        len = bytes.size
-        p = bytes.to_unsafe
-        seg_start = 0
-        i = 0
-        while i < len
-          b = p[i]
-          if b < 0x20_u8 || b == '"'.ord.to_u8 || b == '\\'.ord.to_u8
-            if i > seg_start
-              io.write(bytes[seg_start, i - seg_start])
-            end
-            case b
-            when '"'.ord.to_u8  then io << "\\\""
-            when '\\'.ord.to_u8 then io << "\\\\"
-            when 0x08_u8        then io << "\\b"
-            when 0x0C_u8        then io << "\\f"
-            when 0x0A_u8        then io << "\\n"
-            when 0x0D_u8        then io << "\\r"
-            when 0x09_u8        then io << "\\t"
-            else
-              io << "\\u00"
-              hi = b >> 4
-              lo = b & 0x0F_u8
-              io << (hi < 10 ? ('0'.ord + hi).chr : ('a'.ord + hi - 10).chr)
-              io << (lo < 10 ? ('0'.ord + lo).chr : ('a'.ord + lo - 10).chr)
-            end
-            seg_start = i + 1
-          end
-          i += 1
+        stack = uninitialized StaticArray(UInt8, 4096)
+        writer = VariantJsonWriter.new(stack.to_unsafe, 4096, @metadata, @value)
+        begin
+          writer.write_value(@offset, @end_offset)
+          io.write(Slice.new(writer.buf, writer.len)) if writer.len > 0
+        ensure
+          writer.release
         end
-        if seg_start < len
-          io.write(bytes[seg_start, len - seg_start])
-        end
-        io << '"'
       end
 
       protected def write_json_direct(io : IO) : Nil
-        case basic_type
-        when BasicType::ShortString
-          slen = value_header.to_i32
-          check_bounds(slen)
-          write_json_escaped_bytes(io, @value[@offset + 1, slen])
-        when BasicType::Object
-          num_elements, fid_width, off_width, fids_start, offs_start, vals_start = object_layout
-          io << '{'
-          i = 0
-          while i < num_elements
-            io << ',' if i > 0
-            fid = BinaryUtil.read_uint_le(@value, fids_start + i * fid_width, fid_width).to_i32
-            write_json_escaped_bytes(io, @metadata.field_name_bytes(fid))
-            io << ':'
-            child_at_offset(offs_start, vals_start, off_width, i).write_json_direct(io)
-            i += 1
+        to_json(io)
+      end
+
+      # High-throughput direct byte-buffer JSON serializer for `VariantRef`.
+      private struct VariantJsonWriter
+        DIGIT_PAIRS = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+        HEX_LOWER   = "0123456789abcdef"
+
+        getter buf : UInt8*
+        getter len : Int32
+
+        @cap : Int32
+        @on_heap : Bool
+        @non_ascii : UInt64
+        @val_ptr : UInt8*
+        @meta_ptr : UInt8*
+        @meta_size : Int32
+        @meta_dict_size : Int32
+        @meta_off_size : Int32
+        @meta_offs_start : Int32
+        @meta_data_start : Int32
+
+        def initialize(
+          @buf : UInt8*,
+          @cap : Int32,
+          metadata : VariantMetadata,
+          value : Bytes,
+        )
+          @len = 0
+          @on_heap = false
+          @non_ascii = 0_u64
+          @val_ptr = value.to_unsafe
+          @meta_ptr = metadata.bytes.to_unsafe
+          @meta_size = metadata.bytes.size
+          @meta_dict_size = metadata.dictionary_size
+          @meta_off_size = metadata.offset_size
+          @meta_offs_start = metadata.offsets_start
+          @meta_data_start = metadata.data_start
+        end
+
+        def release : Nil
+          if @on_heap
+            LibC.free(@buf.as(Void*))
+            @on_heap = false
           end
-          io << '}'
-        when BasicType::Array
-          num_elements, off_width, offs_start, vals_start = array_layout
-          io << '['
-          i = 0
-          while i < num_elements
-            io << ',' if i > 0
-            child_at_offset(offs_start, vals_start, off_width, i).write_json_direct(io)
-            i += 1
-          end
-          io << ']'
-        when BasicType::Primitive
-          case value_header
-          when PrimitiveType::Null.value
-            io << "null"
-          when PrimitiveType::BooleanTrue.value
-            io << "true"
-          when PrimitiveType::BooleanFalse.value
-            io << "false"
-          when PrimitiveType::Int8.value
-            check_bounds(1)
-            @value[@offset + 1].to_i8!.to_s(io)
-          when PrimitiveType::Int16.value
-            check_bounds(2)
-            IO::ByteFormat::LittleEndian.decode(Int16, @value[@offset + 1, 2]).to_s(io)
-          when PrimitiveType::Int32.value
-            check_bounds(4)
-            IO::ByteFormat::LittleEndian.decode(Int32, @value[@offset + 1, 4]).to_s(io)
-          when PrimitiveType::Int64.value
-            check_bounds(8)
-            IO::ByteFormat::LittleEndian.decode(Int64, @value[@offset + 1, 8]).to_s(io)
-          when PrimitiveType::Float.value
-            check_bounds(4)
-            v = IO::ByteFormat::LittleEndian.decode(Float32, @value[@offset + 1, 4]).to_f64
-            if v.finite?
-              v.to_s(io)
-            else
-              io << "null"
+        end
+
+        def to_string : String
+          n = @len
+          return "" if n == 0
+          src = @buf
+          if (@non_ascii & 0x8080808080808080_u64) == 0_u64
+            String.new(n) do |out_buf|
+              Intrinsics.memcpy(out_buf, src, n.to_u32, false)
+              {n, n}
             end
-          when PrimitiveType::Double.value
-            check_bounds(8)
-            v = IO::ByteFormat::LittleEndian.decode(Float64, @value[@offset + 1, 8])
-            if v.finite?
-              v.to_s(io)
-            else
-              io << "null"
-            end
-          when PrimitiveType::String.value
-            check_bounds(4)
-            slen = IO::ByteFormat::LittleEndian.decode(UInt32, @value[@offset + 1, 4]).to_i32
-            check_bounds(4 + slen)
-            write_json_escaped_bytes(io, @value[@offset + 5, slen])
-          when PrimitiveType::Decimal4.value, PrimitiveType::Decimal8.value, PrimitiveType::Decimal16.value
-            as_decimal.not_nil!.to_s(io)
-          when PrimitiveType::Date.value
-            io << '"'
-            as_date.not_nil!.to_s(io)
-            io << '"'
-          when PrimitiveType::Timestamp.value
-            io << '"'
-            VariantTimestamp.new(as_timestamp_us.not_nil!).to_s(io)
-            io << '"'
-          when PrimitiveType::TimestampNTZ.value
-            io << '"'
-            VariantTimestampNTZ.new(as_timestamp_us.not_nil!).to_s(io)
-            io << '"'
-          when PrimitiveType::Binary.value
-            io << '"'
-            Base64.strict_encode(as_bytes.not_nil!, io)
-            io << '"'
           else
-            raise VariantError.new("Unsupported Variant primitive type ID: #{value_header}")
+            String.new(n) do |out_buf|
+              Intrinsics.memcpy(out_buf, src, n.to_u32, false)
+              {n, 0}
+            end
+          end
+        end
+
+        @[AlwaysInline]
+        protected def self.load_u32(p : UInt8*) : UInt32
+          v = uninitialized UInt32
+          Intrinsics.memcpy(pointerof(v).as(UInt8*), p, 4_u32, false)
+          v
+        end
+
+        @[AlwaysInline]
+        protected def self.store_u32(p : UInt8*, v : UInt32) : Nil
+          Intrinsics.memcpy(p, pointerof(v).as(UInt8*), 4_u32, false)
+        end
+
+        @[AlwaysInline]
+        protected def self.load_u64(p : UInt8*) : UInt64
+          v = uninitialized UInt64
+          Intrinsics.memcpy(pointerof(v).as(UInt8*), p, 8_u32, false)
+          v
+        end
+
+        @[AlwaysInline]
+        protected def self.store_u64(p : UInt8*, v : UInt64) : Nil
+          Intrinsics.memcpy(p, pointerof(v).as(UInt8*), 8_u32, false)
+        end
+
+        @[AlwaysInline]
+        protected def self.read_i16_le(p : UInt8*) : Int16
+          {% unless flag?(:big_endian) %}
+            v = uninitialized Int16
+            Intrinsics.memcpy(pointerof(v).as(UInt8*), p, 2_u32, false)
+            v
+          {% else %}
+            IO::ByteFormat::LittleEndian.decode(Int16, Slice.new(p, 2))
+          {% end %}
+        end
+
+        @[AlwaysInline]
+        protected def self.read_i32_le(p : UInt8*) : Int32
+          {% unless flag?(:big_endian) %}
+            v = uninitialized Int32
+            Intrinsics.memcpy(pointerof(v).as(UInt8*), p, 4_u32, false)
+            v
+          {% else %}
+            IO::ByteFormat::LittleEndian.decode(Int32, Slice.new(p, 4))
+          {% end %}
+        end
+
+        @[AlwaysInline]
+        protected def self.read_u32_le(p : UInt8*) : UInt32
+          {% unless flag?(:big_endian) %}
+            v = uninitialized UInt32
+            Intrinsics.memcpy(pointerof(v).as(UInt8*), p, 4_u32, false)
+            v
+          {% else %}
+            IO::ByteFormat::LittleEndian.decode(UInt32, Slice.new(p, 4))
+          {% end %}
+        end
+
+        @[AlwaysInline]
+        protected def self.read_i64_le(p : UInt8*) : Int64
+          {% unless flag?(:big_endian) %}
+            v = uninitialized Int64
+            Intrinsics.memcpy(pointerof(v).as(UInt8*), p, 8_u32, false)
+            v
+          {% else %}
+            IO::ByteFormat::LittleEndian.decode(Int64, Slice.new(p, 8))
+          {% end %}
+        end
+
+        @[AlwaysInline]
+        protected def self.read_u64_le(p : UInt8*) : UInt64
+          {% unless flag?(:big_endian) %}
+            v = uninitialized UInt64
+            Intrinsics.memcpy(pointerof(v).as(UInt8*), p, 8_u32, false)
+            v
+          {% else %}
+            IO::ByteFormat::LittleEndian.decode(UInt64, Slice.new(p, 8))
+          {% end %}
+        end
+
+        @[AlwaysInline]
+        protected def self.read_f32_le(p : UInt8*) : Float32
+          {% unless flag?(:big_endian) %}
+            v = uninitialized Float32
+            Intrinsics.memcpy(pointerof(v).as(UInt8*), p, 4_u32, false)
+            v
+          {% else %}
+            IO::ByteFormat::LittleEndian.decode(Float32, Slice.new(p, 4))
+          {% end %}
+        end
+
+        @[AlwaysInline]
+        protected def self.read_f64_le(p : UInt8*) : Float64
+          {% unless flag?(:big_endian) %}
+            v = uninitialized Float64
+            Intrinsics.memcpy(pointerof(v).as(UInt8*), p, 8_u32, false)
+            v
+          {% else %}
+            IO::ByteFormat::LittleEndian.decode(Float64, Slice.new(p, 8))
+          {% end %}
+        end
+
+        @[AlwaysInline]
+        protected def self.read_var_uint_le(p : UInt8*, width : Int32) : UInt32
+          case width
+          when 1
+            p[0].to_u32
+          when 2
+            p[0].to_u32 | (p[1].to_u32 << 8)
+          when 3
+            p[0].to_u32 | (p[1].to_u32 << 8) | (p[2].to_u32 << 16)
+          else
+            read_u32_le(p)
+          end
+        end
+
+        @[AlwaysInline]
+        private def ensure_space(extra : Int32) : Nil
+          needed = @len + extra
+          grow(needed) if needed > @cap
+        end
+
+        @[NoInline]
+        private def grow(needed : Int32) : Nil
+          new_cap = @cap << 1
+          new_cap = needed if new_cap < needed
+          if @on_heap
+            new_buf = LibC.realloc(@buf.as(Void*), LibC::SizeT.new(new_cap)).as(UInt8*)
+            raise VariantError.new("Out of memory growing Variant JSON buffer to #{new_cap} bytes") if new_buf.null?
+            @buf = new_buf
+          else
+            new_buf = LibC.malloc(LibC::SizeT.new(new_cap)).as(UInt8*)
+            raise VariantError.new("Out of memory allocating Variant JSON buffer of #{new_cap} bytes") if new_buf.null?
+            Intrinsics.memcpy(new_buf, @buf, @len.to_u32, false) if @len > 0
+            @buf = new_buf
+            @on_heap = true
+          end
+          @cap = new_cap
+        end
+
+        @[AlwaysInline]
+        private def write_byte(b : UInt8) : Nil
+          ensure_space(1)
+          @buf[@len] = b
+          @len += 1
+        end
+
+        @[AlwaysInline]
+        private def write_ascii_literal(s : String) : Nil
+          n = s.bytesize
+          ensure_space(n)
+          Intrinsics.memcpy(@buf + @len, s.to_unsafe, n.to_u32, false)
+          @len += n
+        end
+
+        @[NoInline]
+        private def write_quoted_ascii_string(s : String) : Nil
+          n = s.bytesize
+          ensure_space(n + 2)
+          dst = @buf + @len
+          dst[0] = '"'.ord.to_u8
+          Intrinsics.memcpy(dst + 1, s.to_unsafe, n.to_u32, false) if n > 0
+          dst[n + 1] = '"'.ord.to_u8
+          @len += n + 2
+        end
+
+        @[NoInline]
+        private def write_escaped_byte(b : UInt8) : Nil
+          ensure_space(6)
+          dst = @buf + @len
+          case b
+          when '"'.ord.to_u8
+            dst[0] = '\\'.ord.to_u8
+            dst[1] = '"'.ord.to_u8
+            @len += 2
+          when '\\'.ord.to_u8
+            dst[0] = '\\'.ord.to_u8
+            dst[1] = '\\'.ord.to_u8
+            @len += 2
+          when 0x08_u8
+            dst[0] = '\\'.ord.to_u8
+            dst[1] = 'b'.ord.to_u8
+            @len += 2
+          when 0x0C_u8
+            dst[0] = '\\'.ord.to_u8
+            dst[1] = 'f'.ord.to_u8
+            @len += 2
+          when 0x0A_u8
+            dst[0] = '\\'.ord.to_u8
+            dst[1] = 'n'.ord.to_u8
+            @len += 2
+          when 0x0D_u8
+            dst[0] = '\\'.ord.to_u8
+            dst[1] = 'r'.ord.to_u8
+            @len += 2
+          when 0x09_u8
+            dst[0] = '\\'.ord.to_u8
+            dst[1] = 't'.ord.to_u8
+            @len += 2
+          else
+            hex = HEX_LOWER.to_unsafe
+            dst[0] = '\\'.ord.to_u8
+            dst[1] = 'u'.ord.to_u8
+            dst[2] = '0'.ord.to_u8
+            dst[3] = '0'.ord.to_u8
+            dst[4] = hex[b >> 4]
+            dst[5] = hex[b & 0x0F_u8]
+            @len += 6
+          end
+        end
+
+        # SWAR 8-byte + 4-byte RFC 8259 JSON string writer. Copies unescaped runs
+        # directly while simultaneously tracking non-ASCII bytes in a local register.
+        private def write_json_string(src : UInt8*, slen : Int32, prepend_comma : Bool = false, append_colon : Bool = false) : Nil
+          extra_lead = prepend_comma ? 2 : 1
+          extra_trail = append_colon ? 2 : 1
+          ensure_space(slen + extra_lead + extra_trail)
+          dst = @buf + @len
+          o = 0
+          if prepend_comma
+            dst[0] = ','.ord.to_u8
+            dst[1] = '"'.ord.to_u8
+            o = 2
+          else
+            dst[0] = '"'.ord.to_u8
+            o = 1
+          end
+          i = 0
+          non_ascii = 0_u64
+
+          {% unless flag?(:big_endian) %}
+            limit8 = slen - 8
+            while i <= limit8
+              w = VariantJsonWriter.load_u64(src + i)
+              x_q = w ^ 0x2222222222222222_u64
+              x_s = w ^ 0x5C5C5C5C5C5C5C5C_u64
+              m = (
+                ((w &- 0x2020202020202020_u64) & ~w) |
+                ((x_q &- 0x0101010101010101_u64) & ~x_q) |
+                ((x_s &- 0x0101010101010101_u64) & ~x_s)
+              ) & 0x8080808080808080_u64
+              if m == 0_u64
+                VariantJsonWriter.store_u64(dst + o, w)
+                non_ascii |= w
+                i += 8
+                o += 8
+              else
+                idx = (m.trailing_zeros_count >> 3).to_i32
+                if idx > 0
+                  Intrinsics.memcpy(dst + o, src + i, idx.to_u32, false)
+                  byte_mask = (1_u64 << (idx << 3)) &- 1_u64
+                  non_ascii |= (w & byte_mask)
+                  o += idx
+                  i += idx
+                end
+                @len += o
+                write_escaped_byte(src[i])
+                i += 1
+                ensure_space((slen - i) + extra_trail)
+                dst = @buf + @len
+                o = 0
+              end
+            end
+
+            if i + 4 <= slen
+              w32 = VariantJsonWriter.load_u32(src + i)
+              xq32 = w32 ^ 0x22222222_u32
+              xs32 = w32 ^ 0x5C5C5C5C_u32
+              m32 = (
+                ((w32 &- 0x20202020_u32) & ~w32) |
+                ((xq32 &- 0x01010101_u32) & ~xq32) |
+                ((xs32 &- 0x01010101_u32) & ~xs32)
+              ) & 0x80808080_u32
+              if m32 == 0_u32
+                VariantJsonWriter.store_u32(dst + o, w32)
+                non_ascii |= w32.to_u64
+                i += 4
+                o += 4
+              end
+            end
+          {% end %}
+
+          while i < slen
+            b = src[i]
+            if b < 0x20_u8 || b == '"'.ord.to_u8 || b == '\\'.ord.to_u8
+              @len += o
+              write_escaped_byte(b)
+              i += 1
+              ensure_space((slen - i) + extra_trail)
+              dst = @buf + @len
+              o = 0
+            else
+              dst[o] = b
+              non_ascii |= b.to_u64
+              o += 1
+              i += 1
+            end
+          end
+
+          @non_ascii |= non_ascii
+          dst[o] = '"'.ord.to_u8
+          if append_colon
+            dst[o + 1] = ':'.ord.to_u8
+            @len += o + 2
+          else
+            @len += o + 1
+          end
+        end
+
+        # Fast zero-allocation signed 64-bit integer to ASCII using 200-byte pair table.
+        @[AlwaysInline]
+        private def write_i64(v : Int64) : Nil
+          ensure_space(21)
+          dst = @buf + @len
+          if v >= 0_i64
+            if v < 10_i64
+              dst[0] = ('0'.ord + v.to_i32).to_u8
+              @len += 1
+              return
+            elsif v < 100_i64
+              pairs = DIGIT_PAIRS.to_unsafe
+              idx = (v.to_i32 << 1)
+              dst[0] = pairs[idx]
+              dst[1] = pairs[idx + 1]
+              @len += 2
+              return
+            elsif v < 1000_i64
+              pairs = DIGIT_PAIRS.to_unsafe
+              vi = v.to_i32
+              q = vi // 100
+              r = (vi - q * 100) << 1
+              dst[0] = ('0'.ord + q).to_u8
+              dst[1] = pairs[r]
+              dst[2] = pairs[r + 1]
+              @len += 3
+              return
+            end
+            write_u64_general(v.to_u64!)
+          else
+            dst[0] = '-'.ord.to_u8
+            @len += 1
+            write_u64_general(0_u64 &- v.to_u64!)
+          end
+        end
+
+        @[NoInline]
+        private def write_u64_general(u : UInt64) : Nil
+          tmp = uninitialized StaticArray(UInt8, 20)
+          tp = tmp.to_unsafe
+          pairs = DIGIT_PAIRS.to_unsafe
+          idx = 20
+          while u >= 100_u64
+            q = u // 100_u64
+            r = ((u &- q &* 100_u64) << 1).to_i32
+            idx -= 2
+            tp[idx] = pairs[r]
+            tp[idx + 1] = pairs[r + 1]
+            u = q
+          end
+          if u >= 10_u64
+            r = (u << 1).to_i32
+            idx -= 2
+            tp[idx] = pairs[r]
+            tp[idx + 1] = pairs[r + 1]
+          else
+            idx -= 1
+            tp[idx] = ('0'.ord.to_u8 &+ u.to_u8!)
+          end
+          n = 20 - idx
+          Intrinsics.memcpy(@buf + @len, tp + idx, n.to_u32, false)
+          @len += n
+        end
+
+        # Direct Dragonbox IEEE-754 Float64 -> JSON shortest representation
+        # matching Crystal's `Float::Printer.shortest` (`point_range = -3..15`)
+        # byte-for-byte with zero IO / String allocation.
+        @[NoInline]
+        private def write_f64(v : Float64) : Nil
+          unless v.finite?
+            write_ascii_literal("null")
+            return
+          end
+
+          ensure_space(32)
+          if v.sign_bit < 0
+            @buf[@len] = '-'.ord.to_u8
+            @len += 1
+            v = -v
+          end
+
+          if v == 0.0
+            dst = @buf + @len
+            dst[0] = '0'.ord.to_u8
+            dst[1] = '.'.ord.to_u8
+            dst[2] = '0'.ord.to_u8
+            @len += 3
+            return
+          end
+
+          significand, decimal_exponent = Float::Printer::Dragonbox.to_decimal(v)
+
+          # Strip trailing decimal zeros (2 digits at a time, then 1)
+          while significand.unsafe_mod(100) == 0
+            significand = significand.unsafe_div(100)
+            decimal_exponent += 2
+          end
+          if significand.unsafe_mod(10) == 0
+            significand = significand.unsafe_div(10)
+            decimal_exponent += 1
+          end
+
+          # Format significand digits using 2-digit lookup table
+          tmp = uninitialized StaticArray(UInt8, 20)
+          tp = tmp.to_unsafe
+          pairs = DIGIT_PAIRS.to_unsafe
+          idx = 20
+          u = significand.to_u64!
+          while u >= 100_u64
+            q = u // 100_u64
+            r = ((u &- q &* 100_u64) << 1).to_i32
+            idx -= 2
+            tp[idx] = pairs[r]
+            tp[idx + 1] = pairs[r + 1]
+            u = q
+          end
+          if u >= 10_u64
+            r = (u << 1).to_i32
+            idx -= 2
+            tp[idx] = pairs[r]
+            tp[idx + 1] = pairs[r + 1]
+          else
+            idx -= 1
+            tp[idx] = ('0'.ord.to_u8 &+ u.to_u8!)
+          end
+
+          d_ptr = tp + idx
+          d_len = 20 - idx
+          exp = decimal_exponent + d_len
+          exp_mode = exp < -3 || exp > 15
+          point = exp_mode ? 1 : exp
+
+          dst = @buf + @len
+          w = 0
+
+          # Integer part
+          if decimal_exponent > 0 && !exp_mode
+            Intrinsics.memcpy(dst, d_ptr, d_len.to_u32, false)
+            w += d_len
+            zeros = decimal_exponent
+            while zeros > 0
+              dst[w] = '0'.ord.to_u8
+              w += 1
+              zeros -= 1
+            end
+            d_len = 0
+          elsif point > 0
+            Intrinsics.memcpy(dst, d_ptr, point.to_u32, false)
+            w += point
+            d_ptr += point
+            d_len -= point
+          else
+            dst[w] = '0'.ord.to_u8
+            w += 1
+          end
+
+          # Fractional part (always written to match Float#to_s)
+          dst[w] = '.'.ord.to_u8
+          w += 1
+          if point < 0
+            zeros = -point
+            while zeros > 0
+              dst[w] = '0'.ord.to_u8
+              w += 1
+              zeros -= 1
+            end
+          end
+          if d_len > 0
+            Intrinsics.memcpy(dst + w, d_ptr, d_len.to_u32, false)
+            w += d_len
+          else
+            dst[w] = '0'.ord.to_u8
+            w += 1
+          end
+
+          @len += w
+
+          if exp_mode
+            write_byte('e'.ord.to_u8)
+            write_byte('+'.ord.to_u8) if exp > 0
+            write_i64((exp - 1).to_i64)
+          end
+        end
+
+        @[AlwaysInline]
+        private def check_bounds(offset : Int32, end_offset : Int32, payload_bytes : Int32) : Nil
+          if offset + 1 + payload_bytes > end_offset
+            raise VariantError.new("Truncated Variant value at offset #{offset} (need #{payload_bytes} payload bytes)")
+          end
+        end
+
+        def write_value(offset : Int32, end_offset : Int32) : Nil
+          val_ptr = @val_ptr
+          hb = val_ptr[offset]
+          bt = hb & 0x03_u8
+          vh = hb >> 2
+
+          case bt
+          when BasicType::ShortString.value
+            slen = vh.to_i32
+            check_bounds(offset, end_offset, slen)
+            write_json_string(val_ptr + offset + 1, slen)
+          when BasicType::Primitive.value
+            case vh
+            when PrimitiveType::Null.value
+              ensure_space(4)
+              dst = @buf + @len
+              dst[0] = 'n'.ord.to_u8
+              dst[1] = 'u'.ord.to_u8
+              dst[2] = 'l'.ord.to_u8
+              dst[3] = 'l'.ord.to_u8
+              @len += 4
+            when PrimitiveType::BooleanTrue.value
+              ensure_space(4)
+              dst = @buf + @len
+              dst[0] = 't'.ord.to_u8
+              dst[1] = 'r'.ord.to_u8
+              dst[2] = 'u'.ord.to_u8
+              dst[3] = 'e'.ord.to_u8
+              @len += 4
+            when PrimitiveType::BooleanFalse.value
+              ensure_space(5)
+              dst = @buf + @len
+              dst[0] = 'f'.ord.to_u8
+              dst[1] = 'a'.ord.to_u8
+              dst[2] = 'l'.ord.to_u8
+              dst[3] = 's'.ord.to_u8
+              dst[4] = 'e'.ord.to_u8
+              @len += 5
+            when PrimitiveType::Int8.value
+              check_bounds(offset, end_offset, 1)
+              write_i64(val_ptr[offset + 1].to_i8!.to_i64)
+            when PrimitiveType::Int16.value
+              check_bounds(offset, end_offset, 2)
+              write_i64(VariantJsonWriter.read_i16_le(val_ptr + offset + 1).to_i64)
+            when PrimitiveType::Int32.value
+              check_bounds(offset, end_offset, 4)
+              write_i64(VariantJsonWriter.read_i32_le(val_ptr + offset + 1).to_i64)
+            when PrimitiveType::Int64.value
+              check_bounds(offset, end_offset, 8)
+              write_i64(VariantJsonWriter.read_i64_le(val_ptr + offset + 1))
+            when PrimitiveType::Float.value
+              check_bounds(offset, end_offset, 4)
+              write_f64(VariantJsonWriter.read_f32_le(val_ptr + offset + 1).to_f64)
+            when PrimitiveType::Double.value
+              check_bounds(offset, end_offset, 8)
+              write_f64(VariantJsonWriter.read_f64_le(val_ptr + offset + 1))
+            when PrimitiveType::String.value
+              check_bounds(offset, end_offset, 4)
+              slen = VariantJsonWriter.read_u32_le(val_ptr + offset + 1).to_i32
+              check_bounds(offset, end_offset, 4 + slen)
+              write_json_string(val_ptr + offset + 5, slen)
+            when PrimitiveType::Decimal4.value
+              check_bounds(offset, end_offset, 5)
+              scale = val_ptr[offset + 1]
+              unscaled = VariantJsonWriter.read_i32_le(val_ptr + offset + 2).to_i128
+              write_ascii_literal(VariantDecimal.new(unscaled, scale).to_s)
+            when PrimitiveType::Decimal8.value
+              check_bounds(offset, end_offset, 9)
+              scale = val_ptr[offset + 1]
+              unscaled = VariantJsonWriter.read_i64_le(val_ptr + offset + 2).to_i128
+              write_ascii_literal(VariantDecimal.new(unscaled, scale).to_s)
+            when PrimitiveType::Decimal16.value
+              check_bounds(offset, end_offset, 17)
+              scale = val_ptr[offset + 1]
+              lo = VariantJsonWriter.read_u64_le(val_ptr + offset + 2).to_u128
+              hi = VariantJsonWriter.read_u64_le(val_ptr + offset + 10).to_u128
+              unscaled = ((hi << 64) | lo).to_i128!
+              write_ascii_literal(VariantDecimal.new(unscaled, scale).to_s)
+            when PrimitiveType::Date.value
+              check_bounds(offset, end_offset, 4)
+              days = VariantJsonWriter.read_i32_le(val_ptr + offset + 1)
+              write_quoted_ascii_string(VariantDate.new(days).to_s)
+            when PrimitiveType::Timestamp.value
+              check_bounds(offset, end_offset, 8)
+              us = VariantJsonWriter.read_i64_le(val_ptr + offset + 1)
+              write_quoted_ascii_string(VariantTimestamp.new(us).to_s)
+            when PrimitiveType::TimestampNTZ.value
+              check_bounds(offset, end_offset, 8)
+              us = VariantJsonWriter.read_i64_le(val_ptr + offset + 1)
+              write_quoted_ascii_string(VariantTimestampNTZ.new(us).to_s)
+            when PrimitiveType::Binary.value
+              check_bounds(offset, end_offset, 4)
+              blen = VariantJsonWriter.read_u32_le(val_ptr + offset + 1).to_i32
+              check_bounds(offset, end_offset, 4 + blen)
+              write_quoted_ascii_string(Base64.strict_encode(Slice.new(val_ptr + offset + 5, blen)))
+            else
+              raise VariantError.new("Unsupported Variant primitive type ID: #{vh}")
+            end
+          when BasicType::Object.value
+            off_width = ((vh & 0x03_u8) + 1).to_i32
+            fid_width = (((vh >> 2) & 0x03_u8) + 1).to_i32
+            is_large = (vh & 0x10_u8) != 0_u8
+
+            pos = offset + 1
+            num_elements = if is_large
+                             if pos + 4 > end_offset
+                               raise VariantError.new("Truncated Variant object header at offset #{offset}")
+                             end
+                             n = VariantJsonWriter.read_u32_le(val_ptr + pos).to_i32
+                             pos += 4
+                             n
+                           else
+                             if pos + 1 > end_offset
+                               raise VariantError.new("Truncated Variant object header at offset #{offset}")
+                             end
+                             n = val_ptr[pos].to_i32
+                             pos += 1
+                             n
+                           end
+
+            fids_start = pos
+            offs_start = fids_start + num_elements * fid_width
+            vals_start = offs_start + (num_elements + 1) * off_width
+            if vals_start > end_offset
+              raise VariantError.new("Truncated Variant object header at offset #{offset}")
+            end
+
+            write_byte('{'.ord.to_u8)
+
+            if num_elements > 0
+              if fid_width == 1 && off_width == 1 && @meta_off_size == 1
+                meta_ptr = @meta_ptr
+                meta_offs = @meta_offs_start
+                meta_data = @meta_data_start
+                meta_dict_size = @meta_dict_size
+                meta_size = @meta_size
+
+                cur_off = val_ptr[offs_start].to_i32
+                i = 0
+                while i < num_elements
+                  fid = val_ptr[fids_start + i].to_i32
+                  if fid >= meta_dict_size
+                    raise VariantError.new("VariantMetadata field_id #{fid} out of range 0...#{meta_dict_size}")
+                  end
+                  ks = meta_ptr[meta_offs + fid].to_i32
+                  ke = meta_ptr[meta_offs + fid + 1].to_i32
+                  if ke < ks || meta_data + ke > meta_size
+                    raise VariantError.new("Corrupt VariantMetadata string offsets [#{ks}, #{ke})")
+                  end
+                  write_json_string(meta_ptr + meta_data + ks, ke - ks, prepend_comma: i > 0, append_colon: true)
+
+                  next_off = val_ptr[offs_start + i + 1].to_i32
+                  c_start = vals_start + cur_off
+                  c_end = vals_start + next_off
+                  if next_off < cur_off || c_end > end_offset
+                    raise VariantError.new("Corrupt Variant child offsets [#{cur_off}, #{next_off})")
+                  end
+                  write_value(c_start, c_end)
+                  cur_off = next_off
+                  i += 1
+                end
+              else
+                meta_ptr = @meta_ptr
+                meta_offs = @meta_offs_start
+                meta_data = @meta_data_start
+                meta_off_size = @meta_off_size
+                meta_dict_size = @meta_dict_size
+                meta_size = @meta_size
+
+                cur_off = VariantJsonWriter.read_var_uint_le(val_ptr + offs_start, off_width).to_i32
+                i = 0
+                while i < num_elements
+                  fid = VariantJsonWriter.read_var_uint_le(val_ptr + fids_start + i * fid_width, fid_width).to_i32
+                  if fid >= meta_dict_size
+                    raise VariantError.new("VariantMetadata field_id #{fid} out of range 0...#{meta_dict_size}")
+                  end
+                  off_pos = meta_offs + fid * meta_off_size
+                  ks = VariantJsonWriter.read_var_uint_le(meta_ptr + off_pos, meta_off_size).to_i32
+                  ke = VariantJsonWriter.read_var_uint_le(meta_ptr + off_pos + meta_off_size, meta_off_size).to_i32
+                  if ke < ks || meta_data + ke > meta_size
+                    raise VariantError.new("Corrupt VariantMetadata string offsets [#{ks}, #{ke})")
+                  end
+                  write_json_string(meta_ptr + meta_data + ks, ke - ks, prepend_comma: i > 0, append_colon: true)
+
+                  next_off = VariantJsonWriter.read_var_uint_le(val_ptr + offs_start + (i + 1) * off_width, off_width).to_i32
+                  c_start = vals_start + cur_off
+                  c_end = vals_start + next_off
+                  if next_off < cur_off || c_end > end_offset
+                    raise VariantError.new("Corrupt Variant child offsets [#{cur_off}, #{next_off})")
+                  end
+                  write_value(c_start, c_end)
+                  cur_off = next_off
+                  i += 1
+                end
+              end
+            end
+
+            write_byte('}'.ord.to_u8)
+          else
+            # BasicType::Array
+            off_width = ((vh & 0x03_u8) + 1).to_i32
+            is_large = (vh & 0x04_u8) != 0_u8
+
+            pos = offset + 1
+            num_elements = if is_large
+                             if pos + 4 > end_offset
+                               raise VariantError.new("Truncated Variant array header at offset #{offset}")
+                             end
+                             n = VariantJsonWriter.read_u32_le(val_ptr + pos).to_i32
+                             pos += 4
+                             n
+                           else
+                             if pos + 1 > end_offset
+                               raise VariantError.new("Truncated Variant array header at offset #{offset}")
+                             end
+                             n = val_ptr[pos].to_i32
+                             pos += 1
+                             n
+                           end
+
+            offs_start = pos
+            vals_start = offs_start + (num_elements + 1) * off_width
+            if vals_start > end_offset
+              raise VariantError.new("Truncated Variant array header at offset #{offset}")
+            end
+
+            write_byte('['.ord.to_u8)
+
+            if num_elements > 0
+              if off_width == 1
+                cur_off = val_ptr[offs_start].to_i32
+                i = 0
+                while i < num_elements
+                  write_byte(','.ord.to_u8) if i > 0
+                  next_off = val_ptr[offs_start + i + 1].to_i32
+                  c_start = vals_start + cur_off
+                  c_end = vals_start + next_off
+                  if next_off < cur_off || c_end > end_offset
+                    raise VariantError.new("Corrupt Variant child offsets [#{cur_off}, #{next_off})")
+                  end
+                  write_value(c_start, c_end)
+                  cur_off = next_off
+                  i += 1
+                end
+              else
+                cur_off = VariantJsonWriter.read_var_uint_le(val_ptr + offs_start, off_width).to_i32
+                i = 0
+                while i < num_elements
+                  write_byte(','.ord.to_u8) if i > 0
+                  next_off = VariantJsonWriter.read_var_uint_le(val_ptr + offs_start + (i + 1) * off_width, off_width).to_i32
+                  c_start = vals_start + cur_off
+                  c_end = vals_start + next_off
+                  if next_off < cur_off || c_end > end_offset
+                    raise VariantError.new("Corrupt Variant child offsets [#{cur_off}, #{next_off})")
+                  end
+                  write_value(c_start, c_end)
+                  cur_off = next_off
+                  i += 1
+                end
+              end
+            end
+
+            write_byte(']'.ord.to_u8)
           end
         end
       end

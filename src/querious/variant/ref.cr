@@ -261,7 +261,7 @@ module Querious
             mid = lo + ((hi - lo) >> 1)
             fid = BinaryUtil.read_uint_le(@value, fids_start + mid * fid_width, fid_width).to_i32
             if fid == target_fid
-              return child_at_offset(offs_start, vals_start, off_width, mid)
+              return object_child_at_offset(offs_start, vals_start, off_width, num_elements, mid)
             elsif fid < target_fid
               lo = mid + 1
             else
@@ -278,7 +278,7 @@ module Querious
             fid = BinaryUtil.read_uint_le(@value, fids_start + mid * fid_width, fid_width).to_i32
             cmp = BinaryUtil.compare_bytes(@metadata.field_name_bytes(fid), target)
             if cmp == 0
-              return child_at_offset(offs_start, vals_start, off_width, mid)
+              return object_child_at_offset(offs_start, vals_start, off_width, num_elements, mid)
             elsif cmp < 0
               lo = mid + 1
             else
@@ -367,7 +367,7 @@ module Querious
         num_elements, fid_width, off_width, fids_start, offs_start, vals_start = object_layout
         num_elements.times do |i|
           fid = BinaryUtil.read_uint_le(@value, fids_start + i * fid_width, fid_width).to_i32
-          child = child_at_offset(offs_start, vals_start, off_width, i)
+          child = object_child_at_offset(offs_start, vals_start, off_width, num_elements, i)
           yield @metadata.field_name(fid), child
         end
       end
@@ -384,12 +384,57 @@ module Querious
       # Extracts this sub-value as a self-contained framed `VariantBlob` without
       # re-parsing nested children.
       def to_blob : Bytes
-        val_slice = @value[@offset, @end_offset - @offset]
+        val_slice = @value[@offset, encoded_byte_size]
         if basic_type.primitive? || basic_type.short_string?
           VariantBlob.pack(VariantMetadata::EMPTY_BYTES, val_slice)
         else
           VariantBlob.pack(@metadata.bytes, val_slice)
         end
+      end
+
+      private def encoded_byte_size : Int32
+        len = case basic_type
+              when BasicType::ShortString
+                1 + value_header.to_i32
+              when BasicType::Primitive
+                case value_header
+                when PrimitiveType::Null.value, PrimitiveType::BooleanTrue.value, PrimitiveType::BooleanFalse.value
+                  1
+                when PrimitiveType::Int8.value
+                  2
+                when PrimitiveType::Int16.value
+                  3
+                when PrimitiveType::Int32.value, PrimitiveType::Float.value, PrimitiveType::Date.value
+                  5
+                when PrimitiveType::Int64.value, PrimitiveType::Double.value, PrimitiveType::Timestamp.value, PrimitiveType::TimestampNTZ.value
+                  9
+                when PrimitiveType::Decimal4.value
+                  6
+                when PrimitiveType::Decimal8.value
+                  10
+                when PrimitiveType::Decimal16.value
+                  18
+                when PrimitiveType::Binary.value, PrimitiveType::String.value
+                  check_bounds(4)
+                  5 + IO::ByteFormat::LittleEndian.decode(UInt32, @value[@offset + 1, 4]).to_i32
+                else
+                  raise VariantError.new("Unsupported Variant primitive type ID: #{value_header}")
+                end
+              when BasicType::Object
+                num_elements, _, off_width, _, offs_start, vals_start = object_layout
+                total_off = BinaryUtil.read_uint_le(@value, offs_start + num_elements * off_width, off_width).to_i32
+                (vals_start + total_off) - @offset
+              when BasicType::Array
+                num_elements, off_width, offs_start, vals_start = array_layout
+                total_off = BinaryUtil.read_uint_le(@value, offs_start + num_elements * off_width, off_width).to_i32
+                (vals_start + total_off) - @offset
+              else
+                raise VariantError.new("Invalid Variant basic type")
+              end
+        if len <= 0 || @offset + len > @end_offset
+          raise VariantError.new("Truncated Variant value at offset #{@offset} (need #{len} bytes)")
+        end
+        len
       end
 
       # Converts this `VariantRef` into an owned recursive `VariantValue`.
@@ -1149,7 +1194,12 @@ module Querious
                 meta_dict_size = @meta_dict_size
                 meta_size = @meta_size
 
-                cur_off = val_ptr[offs_start].to_i32
+                total_off = val_ptr[offs_start + num_elements].to_i32
+                obj_val_end = vals_start + total_off
+                if obj_val_end > end_offset
+                  raise VariantError.new("Corrupt Variant object value size #{total_off}")
+                end
+
                 i = 0
                 while i < num_elements
                   fid = val_ptr[fids_start + i].to_i32
@@ -1163,14 +1213,11 @@ module Querious
                   end
                   write_json_string(meta_ptr + meta_data + ks, ke - ks, prepend_comma: i > 0, append_colon: true)
 
-                  next_off = val_ptr[offs_start + i + 1].to_i32
-                  c_start = vals_start + cur_off
-                  c_end = vals_start + next_off
-                  if next_off < cur_off || c_end > end_offset
-                    raise VariantError.new("Corrupt Variant child offsets [#{cur_off}, #{next_off})")
+                  cur_off = val_ptr[offs_start + i].to_i32
+                  if cur_off >= total_off
+                    raise VariantError.new("Corrupt Variant child offset #{cur_off} >= #{total_off}")
                   end
-                  write_value(c_start, c_end)
-                  cur_off = next_off
+                  write_value(vals_start + cur_off, obj_val_end)
                   i += 1
                 end
               else
@@ -1181,7 +1228,12 @@ module Querious
                 meta_dict_size = @meta_dict_size
                 meta_size = @meta_size
 
-                cur_off = VariantJsonWriter.read_var_uint_le(val_ptr + offs_start, off_width).to_i32
+                total_off = VariantJsonWriter.read_var_uint_le(val_ptr + offs_start + num_elements * off_width, off_width).to_i32
+                obj_val_end = vals_start + total_off
+                if obj_val_end > end_offset
+                  raise VariantError.new("Corrupt Variant object value size #{total_off}")
+                end
+
                 i = 0
                 while i < num_elements
                   fid = VariantJsonWriter.read_var_uint_le(val_ptr + fids_start + i * fid_width, fid_width).to_i32
@@ -1196,14 +1248,11 @@ module Querious
                   end
                   write_json_string(meta_ptr + meta_data + ks, ke - ks, prepend_comma: i > 0, append_colon: true)
 
-                  next_off = VariantJsonWriter.read_var_uint_le(val_ptr + offs_start + (i + 1) * off_width, off_width).to_i32
-                  c_start = vals_start + cur_off
-                  c_end = vals_start + next_off
-                  if next_off < cur_off || c_end > end_offset
-                    raise VariantError.new("Corrupt Variant child offsets [#{cur_off}, #{next_off})")
+                  cur_off = VariantJsonWriter.read_var_uint_le(val_ptr + offs_start + i * off_width, off_width).to_i32
+                  if cur_off >= total_off
+                    raise VariantError.new("Corrupt Variant child offset #{cur_off} >= #{total_off}")
                   end
-                  write_value(c_start, c_end)
-                  cur_off = next_off
+                  write_value(vals_start + cur_off, obj_val_end)
                   i += 1
                 end
               end
@@ -1376,6 +1425,24 @@ module Querious
           raise VariantError.new("Truncated Variant array header at offset #{@offset}")
         end
         {num_elements, off_width, offs_start, vals_start}
+      end
+
+      @[AlwaysInline]
+      private def object_child_at_offset(
+        offs_start : Int32,
+        vals_start : Int32,
+        off_width : Int32,
+        num_elements : Int32,
+        idx : Int32,
+      ) : VariantRef
+        s_off = BinaryUtil.read_uint_le(@value, offs_start + idx * off_width, off_width).to_i32
+        total_off = BinaryUtil.read_uint_le(@value, offs_start + num_elements * off_width, off_width).to_i32
+        c_start = vals_start + s_off
+        obj_val_end = vals_start + total_off
+        if s_off >= total_off || obj_val_end > @end_offset
+          raise VariantError.new("Corrupt Variant child offset #{s_off} (value region size #{total_off})")
+        end
+        VariantRef.new(@metadata, @value, c_start, obj_val_end)
       end
 
       @[AlwaysInline]

@@ -1,0 +1,237 @@
+require "querious-columnar"
+
+module Querious
+  # Pure-Crystal implementation of the Parquet / Apache Iceberg v3 Binary
+  # `Variant` specification, zero-copy `VariantRef` navigation, columnar
+  # subcolumn shredding with zone-map pruning, and vectorized SQL Variant UDFs.
+  module Variant
+    VERSION = 1_u8
+
+    class VariantError < ::Querious::Error
+    end
+
+    # Low-level unsigned little-endian variable-width (1..4 byte) integer helpers
+    # shared by `VariantMetadata`, `VariantEncoder`, and `VariantRef`.
+    module BinaryUtil
+      extend self
+
+      @[AlwaysInline]
+      def byte_width_for(max_value : UInt32) : Int32
+        if max_value <= 0xFF_u32
+          1
+        elsif max_value <= 0xFFFF_u32
+          2
+        elsif max_value <= 0xFF_FFFF_u32
+          3
+        else
+          4
+        end
+      end
+
+      @[AlwaysInline]
+      def read_uint_le(bytes : Bytes, offset : Int32, width : Int32) : UInt32
+        if offset < 0 || offset + width > bytes.size
+          raise VariantError.new("Truncated Variant buffer at offset #{offset} (need #{width} bytes, size #{bytes.size})")
+        end
+        p = bytes.to_unsafe + offset
+        case width
+        when 1
+          p[0].to_u32
+        when 2
+          p[0].to_u32 | (p[1].to_u32 << 8)
+        when 3
+          p[0].to_u32 | (p[1].to_u32 << 8) | (p[2].to_u32 << 16)
+        when 4
+          p[0].to_u32 | (p[1].to_u32 << 8) | (p[2].to_u32 << 16) | (p[3].to_u32 << 24)
+        else
+          raise VariantError.new("Invalid Variant integer width: #{width}")
+        end
+      end
+
+      @[AlwaysInline]
+      def write_uint_le(io : IO, value : UInt32, width : Int32) : Nil
+        case width
+        when 1
+          io.write_byte((value & 0xFF_u32).to_u8)
+        when 2
+          io.write_byte((value & 0xFF_u32).to_u8)
+          io.write_byte(((value >> 8) & 0xFF_u32).to_u8)
+        when 3
+          io.write_byte((value & 0xFF_u32).to_u8)
+          io.write_byte(((value >> 8) & 0xFF_u32).to_u8)
+          io.write_byte(((value >> 16) & 0xFF_u32).to_u8)
+        when 4
+          io.write_byte((value & 0xFF_u32).to_u8)
+          io.write_byte(((value >> 8) & 0xFF_u32).to_u8)
+          io.write_byte(((value >> 16) & 0xFF_u32).to_u8)
+          io.write_byte(((value >> 24) & 0xFF_u32).to_u8)
+        else
+          raise VariantError.new("Invalid Variant integer width: #{width}")
+        end
+      end
+
+      # Unsigned lexicographical byte comparison matching UTF-8 codepoint order.
+      @[AlwaysInline]
+      def compare_bytes(a : Bytes, b : Bytes) : Int32
+        min_len = Math.min(a.size, b.size)
+        if min_len > 0
+          cmp = LibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), min_len.to_u64)
+          return cmp < 0 ? -1 : 1 if cmp != 0
+        end
+        a.size <=> b.size
+      end
+    end
+
+    # Spec-compliant Parquet / Apache Iceberg v3 Binary Variant v1 Metadata.
+    #
+    # Binary layout:
+    # - `header` (1 byte):
+    #   - bits 0..3: `version` (1)
+    #   - bit 4: `sorted_strings` (1 = dictionary sorted & unique in UTF-8 order)
+    #   - bit 5: reserved (0)
+    #   - bits 6..7: `offset_size_minus_one` (0..3 => 1..4 byte little-endian offsets)
+    # - `dictionary_size`: `offset_size` bytes unsigned LE (`N`)
+    # - `offsets`: `(N + 1)` integers of `offset_size` bytes unsigned LE
+    # - `string_data`: concatenated UTF-8 bytes of all `N` field names
+    #
+    # Operates zero-copy directly over the raw `Bytes` slice with O(log N)
+    # zero-allocation binary search when `sorted_strings?` is true.
+    struct VariantMetadata
+      # Canonical 3-byte empty v1 metadata (version=1, sorted_strings=1, offset_size=1, dict_size=0, offset[0]=0).
+      EMPTY_BYTES = Bytes[0x11_u8, 0x00_u8, 0x00_u8]
+
+      getter bytes : Bytes
+      getter version : UInt8
+      getter? sorted_strings : Bool
+      getter offset_size : Int32
+      getter dictionary_size : Int32
+      getter offsets_start : Int32
+      getter data_start : Int32
+
+      def self.empty : VariantMetadata
+        new(EMPTY_BYTES)
+      end
+
+      # Builds a canonical sorted, deduplicated v1 metadata buffer from `names`.
+      def self.build(names : Enumerable(String), sorted : Bool = true) : VariantMetadata
+        list = if sorted
+                 set = Set(String).new
+                 names.each { |n| set.add(n) }
+                 arr = set.to_a
+                 arr.sort! { |a, b| BinaryUtil.compare_bytes(a.to_slice, b.to_slice) }
+                 arr
+               else
+                 names.to_a
+               end
+        return empty if list.empty?
+
+        total_str_bytes = 0_u64
+        list.each { |s| total_str_bytes += s.bytesize.to_u64 }
+        max_num = Math.max(list.size.to_u64, total_str_bytes)
+        if max_num > UInt32::MAX.to_u64
+          raise VariantError.new("VariantMetadata exceeds 4 GiB offset limit")
+        end
+
+        offset_size = BinaryUtil.byte_width_for(max_num.to_u32)
+        header = VERSION | (sorted ? 0x10_u8 : 0x00_u8) | (((offset_size - 1).to_u8 & 0x03_u8) << 6)
+        buf_size = 1 + offset_size + (list.size + 1) * offset_size + total_str_bytes.to_i32
+        io = IO::Memory.new(buf_size)
+        io.write_byte(header)
+        BinaryUtil.write_uint_le(io, list.size.to_u32, offset_size)
+
+        cur = 0_u32
+        BinaryUtil.write_uint_le(io, cur, offset_size)
+        list.each do |s|
+          cur += s.bytesize.to_u32
+          BinaryUtil.write_uint_le(io, cur, offset_size)
+        end
+        list.each { |s| io.write(s.to_slice) }
+        new(io.to_slice)
+      end
+
+      def initialize(@bytes : Bytes)
+        raise VariantError.new("Empty VariantMetadata buffer") if @bytes.size < 3
+        header = @bytes[0]
+        @version = header & 0x0F_u8
+        unless @version == VERSION
+          raise VariantError.new("Unsupported VariantMetadata version: #{@version}")
+        end
+        @sorted_strings = (header & 0x10_u8) != 0_u8
+        @offset_size = (((header >> 6) & 0x03_u8) + 1).to_i32
+        @dictionary_size = BinaryUtil.read_uint_le(@bytes, 1, @offset_size).to_i32
+        @offsets_start = 1 + @offset_size
+        @data_start = @offsets_start + (@dictionary_size + 1) * @offset_size
+        if @data_start > @bytes.size
+          raise VariantError.new("Truncated VariantMetadata offsets table")
+        end
+        total_data = BinaryUtil.read_uint_le(@bytes, @offsets_start + @dictionary_size * @offset_size, @offset_size).to_i32
+        if @data_start + total_data > @bytes.size
+          raise VariantError.new("Truncated VariantMetadata string data")
+        end
+      end
+
+      def empty? : Bool
+        @dictionary_size == 0
+      end
+
+      def size : Int32
+        @dictionary_size
+      end
+
+      # Returns a zero-copy UTF-8 `Bytes` slice for field ID `field_id`.
+      @[AlwaysInline]
+      def field_name_bytes(field_id : Int32) : Bytes
+        if field_id < 0 || field_id >= @dictionary_size
+          raise VariantError.new("VariantMetadata field_id #{field_id} out of range 0...#{@dictionary_size}")
+        end
+        off_pos = @offsets_start + field_id * @offset_size
+        s_off = BinaryUtil.read_uint_le(@bytes, off_pos, @offset_size).to_i32
+        e_off = BinaryUtil.read_uint_le(@bytes, off_pos + @offset_size, @offset_size).to_i32
+        if e_off < s_off || @data_start + e_off > @bytes.size
+          raise VariantError.new("Corrupt VariantMetadata string offsets [#{s_off}, #{e_off})")
+        end
+        @bytes[@data_start + s_off, e_off - s_off]
+      end
+
+      # Returns the field name `String` for `field_id`.
+      def field_name(field_id : Int32) : String
+        String.new(field_name_bytes(field_id))
+      end
+
+      # Looks up `name` in the metadata dictionary with zero heap allocation.
+      # Uses O(log N) binary search when `sorted_strings?` is true, or linear scan otherwise.
+      def find_field_id(name : String) : Int32?
+        find_field_id(name.to_slice)
+      end
+
+      def find_field_id(target : Bytes) : Int32?
+        return nil if @dictionary_size == 0
+        if @sorted_strings
+          lo = 0
+          hi = @dictionary_size - 1
+          while lo <= hi
+            mid = lo + ((hi - lo) >> 1)
+            cmp = BinaryUtil.compare_bytes(field_name_bytes(mid), target)
+            if cmp == 0
+              return mid
+            elsif cmp < 0
+              lo = mid + 1
+            else
+              hi = mid - 1
+            end
+          end
+          nil
+        else
+          @dictionary_size.times do |i|
+            return i if BinaryUtil.compare_bytes(field_name_bytes(i), target) == 0
+          end
+          nil
+        end
+      end
+
+      def field_names : Array(String)
+        Array(String).new(@dictionary_size) { |i| field_name(i) }
+      end
+    end
+  end
+end

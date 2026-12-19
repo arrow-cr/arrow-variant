@@ -422,13 +422,146 @@ module Querious
         end
       end
 
-      # Serializes this `VariantRef` to canonical JSON.
+      # Serializes this `VariantRef` to canonical JSON directly from binary bytes
+      # with zero intermediate `String` allocations for field names or string values.
       def to_json : String
-        String.build { |io| to_json(io) }
+        est = Math.max(64, (@end_offset - @offset) * 2)
+        String.build(est) { |io| write_json_direct(io) }
       end
 
       def to_json(io : IO) : Nil
-        JSON.build(io) { |jb| write_json(jb) }
+        write_json_direct(io)
+      end
+
+      private def write_json_escaped_bytes(io : IO, bytes : Bytes) : Nil
+        io << '"'
+        len = bytes.size
+        p = bytes.to_unsafe
+        seg_start = 0
+        i = 0
+        while i < len
+          b = p[i]
+          if b < 0x20_u8 || b == '"'.ord.to_u8 || b == '\\'.ord.to_u8
+            if i > seg_start
+              io.write(bytes[seg_start, i - seg_start])
+            end
+            case b
+            when '"'.ord.to_u8  then io << "\\\""
+            when '\\'.ord.to_u8 then io << "\\\\"
+            when 0x08_u8        then io << "\\b"
+            when 0x0C_u8        then io << "\\f"
+            when 0x0A_u8        then io << "\\n"
+            when 0x0D_u8        then io << "\\r"
+            when 0x09_u8        then io << "\\t"
+            else
+              io << "\\u00"
+              hi = b >> 4
+              lo = b & 0x0F_u8
+              io << (hi < 10 ? ('0'.ord + hi).chr : ('a'.ord + hi - 10).chr)
+              io << (lo < 10 ? ('0'.ord + lo).chr : ('a'.ord + lo - 10).chr)
+            end
+            seg_start = i + 1
+          end
+          i += 1
+        end
+        if seg_start < len
+          io.write(bytes[seg_start, len - seg_start])
+        end
+        io << '"'
+      end
+
+      protected def write_json_direct(io : IO) : Nil
+        case basic_type
+        when BasicType::ShortString
+          slen = value_header.to_i32
+          check_bounds(slen)
+          write_json_escaped_bytes(io, @value[@offset + 1, slen])
+        when BasicType::Object
+          num_elements, fid_width, off_width, fids_start, offs_start, vals_start = object_layout
+          io << '{'
+          i = 0
+          while i < num_elements
+            io << ',' if i > 0
+            fid = BinaryUtil.read_uint_le(@value, fids_start + i * fid_width, fid_width).to_i32
+            write_json_escaped_bytes(io, @metadata.field_name_bytes(fid))
+            io << ':'
+            child_at_offset(offs_start, vals_start, off_width, i).write_json_direct(io)
+            i += 1
+          end
+          io << '}'
+        when BasicType::Array
+          num_elements, off_width, offs_start, vals_start = array_layout
+          io << '['
+          i = 0
+          while i < num_elements
+            io << ',' if i > 0
+            child_at_offset(offs_start, vals_start, off_width, i).write_json_direct(io)
+            i += 1
+          end
+          io << ']'
+        when BasicType::Primitive
+          case value_header
+          when PrimitiveType::Null.value
+            io << "null"
+          when PrimitiveType::BooleanTrue.value
+            io << "true"
+          when PrimitiveType::BooleanFalse.value
+            io << "false"
+          when PrimitiveType::Int8.value
+            check_bounds(1)
+            @value[@offset + 1].to_i8!.to_s(io)
+          when PrimitiveType::Int16.value
+            check_bounds(2)
+            IO::ByteFormat::LittleEndian.decode(Int16, @value[@offset + 1, 2]).to_s(io)
+          when PrimitiveType::Int32.value
+            check_bounds(4)
+            IO::ByteFormat::LittleEndian.decode(Int32, @value[@offset + 1, 4]).to_s(io)
+          when PrimitiveType::Int64.value
+            check_bounds(8)
+            IO::ByteFormat::LittleEndian.decode(Int64, @value[@offset + 1, 8]).to_s(io)
+          when PrimitiveType::Float.value
+            check_bounds(4)
+            v = IO::ByteFormat::LittleEndian.decode(Float32, @value[@offset + 1, 4]).to_f64
+            if v.finite?
+              v.to_s(io)
+            else
+              io << "null"
+            end
+          when PrimitiveType::Double.value
+            check_bounds(8)
+            v = IO::ByteFormat::LittleEndian.decode(Float64, @value[@offset + 1, 8])
+            if v.finite?
+              v.to_s(io)
+            else
+              io << "null"
+            end
+          when PrimitiveType::String.value
+            check_bounds(4)
+            slen = IO::ByteFormat::LittleEndian.decode(UInt32, @value[@offset + 1, 4]).to_i32
+            check_bounds(4 + slen)
+            write_json_escaped_bytes(io, @value[@offset + 5, slen])
+          when PrimitiveType::Decimal4.value, PrimitiveType::Decimal8.value, PrimitiveType::Decimal16.value
+            as_decimal.not_nil!.to_s(io)
+          when PrimitiveType::Date.value
+            io << '"'
+            as_date.not_nil!.to_s(io)
+            io << '"'
+          when PrimitiveType::Timestamp.value
+            io << '"'
+            VariantTimestamp.new(as_timestamp_us.not_nil!).to_s(io)
+            io << '"'
+          when PrimitiveType::TimestampNTZ.value
+            io << '"'
+            VariantTimestampNTZ.new(as_timestamp_us.not_nil!).to_s(io)
+            io << '"'
+          when PrimitiveType::Binary.value
+            io << '"'
+            Base64.strict_encode(as_bytes.not_nil!, io)
+            io << '"'
+          else
+            raise VariantError.new("Unsupported Variant primitive type ID: #{value_header}")
+          end
+        end
       end
 
       def write_json(jb : JSON::Builder) : Nil

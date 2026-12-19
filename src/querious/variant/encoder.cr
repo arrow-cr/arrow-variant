@@ -239,14 +239,26 @@ module Querious
 
       SHORT_STRING_MAX_BYTES = 63
 
-      # Encodes a JSON string into `{metadata, value}` binary buffers.
+      # Encodes a JSON string directly from UTF-8 bytes into `{metadata, value}`
+      # binary buffers without allocating a `JSON::Any` DOM.
       def encode_json(json_str : String) : {Bytes, Bytes}
-        encode_json_any(JSON.parse(json_str))
+        encode_json(json_str.to_slice)
+      end
+
+      # Encodes raw UTF-8 JSON bytes directly into `{metadata, value}` binary buffers.
+      def encode_json(json_bytes : Bytes) : {Bytes, Bytes}
+        FastJsonEncoder.encode(json_bytes)
       end
 
       # Encodes a JSON string into a self-contained framed `VariantBlob`.
       def encode_json_blob(json_str : String) : Bytes
         meta, val = encode_json(json_str)
+        VariantBlob.pack(meta, val)
+      end
+
+      # Encodes raw UTF-8 JSON bytes into a self-contained framed `VariantBlob`.
+      def encode_json_blob(json_bytes : Bytes) : Bytes
+        meta, val = encode_json(json_bytes)
         VariantBlob.pack(meta, val)
       end
 
@@ -307,7 +319,7 @@ module Querious
         end
         sorted_keys = keys.to_a
         sorted_keys.sort! { |a, b| BinaryUtil.compare_bytes(a.to_slice, b.to_slice) }
-        meta = VariantMetadata.build(sorted_keys, sorted: true)
+        meta = VariantMetadata.build_presorted(sorted_keys)
         map = Hash(String, Int32).new(initial_capacity: sorted_keys.size)
         sorted_keys.each_with_index { |k, i| map[k] = i }
         {meta, map}
@@ -595,6 +607,1027 @@ module Querious
       @[AlwaysInline]
       private def write_le(io : IO, v : Int16 | Int32 | Int64 | UInt32 | UInt64 | Float32 | Float64) : Nil
         IO::ByteFormat::LittleEndian.encode(v, io)
+      end
+    end
+
+    # Direct single-pass byte-level JSON -> Binary Variant v1 encoder.
+    #
+    # Eliminates `JSON::Any` DOM allocation, per-key `String` allocations,
+    # `Set`/`Hash` dictionary construction, and per-child `IO::Memory` buffers.
+    # Uses stack-resident fixed arenas for typical documents (<= 64 nodes/fields),
+    # spilling seamlessly to heap arrays for wide objects or large arrays, and
+    # emits exact-sized `{metadata, value}` buffers in a single pass.
+    struct FastJsonEncoder
+      private MAX_DEPTH       =         128
+      private INLINE_CAP      =          64
+      private LOCAL_OBJ_CAP   =           8
+      private LOCAL_ARR_CAP   =          16
+      private UNESC_FLAG_MASK = 0x4000_0000
+
+      private POW10 = StaticArray[
+        1.0,
+        1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
+        1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20,
+        1e21, 1e22,
+      ]
+
+      private enum JKind : UInt8
+        Null   = 0
+        True   = 1
+        False  = 2
+        Int    = 3
+        Float  = 4
+        Str    = 5
+        Array  = 6
+        Object = 7
+      end
+
+      private struct JNode
+        property kind : JKind
+        property a : Int32
+        property b : Int32
+        property val : Int64
+        property enc_size : Int32
+        property aux : Int32
+
+        def initialize(
+          @kind : JKind = JKind::Null,
+          @a : Int32 = 0,
+          @b : Int32 = 0,
+          @val : Int64 = 0_i64,
+          @enc_size : Int32 = 0,
+          @aux : Int32 = 0,
+        )
+        end
+      end
+
+      private struct JField
+        property key_off : Int32
+        property key_len : Int32
+        property key_unesc : Bool
+        property val_node : Int32
+        property field_id : Int32
+
+        def initialize(
+          @key_off : Int32 = 0,
+          @key_len : Int32 = 0,
+          @key_unesc : Bool = false,
+          @val_node : Int32 = 0,
+          @field_id : Int32 = 0,
+        )
+        end
+      end
+
+      def self.encode(json_bytes : Bytes) : {Bytes, Bytes}
+        nodes_buf = uninitialized StaticArray(JNode, 64)
+        fields_buf = uninitialized StaticArray(JField, 64)
+        elems_buf = uninitialized StaticArray(Int32, 64)
+        enc = new(json_bytes, nodes_buf.to_unsafe, fields_buf.to_unsafe, elems_buf.to_unsafe)
+        enc.run
+      end
+
+      @ptr : Pointer(UInt8)
+      @len : Int32
+      @pos : Int32 = 0
+      @depth : Int32 = 0
+
+      @nodes_inline_ptr : Pointer(JNode)
+      @nodes_heap : Array(JNode)? = nil
+      @nodes_len : Int32 = 0
+
+      @fields_inline_ptr : Pointer(JField)
+      @fields_heap : Array(JField)? = nil
+      @fields_len : Int32 = 0
+
+      @elems_inline_ptr : Pointer(Int32)
+      @elems_heap : Array(Int32)? = nil
+      @elems_len : Int32 = 0
+
+      @unescaped : Array(UInt8)? = nil
+
+      def initialize(
+        json_bytes : Bytes,
+        @nodes_inline_ptr : Pointer(JNode),
+        @fields_inline_ptr : Pointer(JField),
+        @elems_inline_ptr : Pointer(Int32),
+      )
+        @ptr = json_bytes.to_unsafe
+        @len = json_bytes.size
+      end
+
+      def run : {Bytes, Bytes}
+        skip_ws
+        if @pos >= @len
+          raise JSON::ParseException.new("Unexpected end of JSON input", 1, @pos + 1)
+        end
+        root = parse_value
+        skip_ws
+        if @pos < @len
+          raise JSON::ParseException.new("Unexpected trailing JSON token", 1, @pos + 1)
+        end
+
+        unesc_ptr = (u = @unescaped) ? u.to_unsafe : Pointer(UInt8).null
+        nptr = nodes_ptr
+        fptr = fields_ptr
+        eptr = elems_ptr
+
+        meta_bytes = build_metadata_and_assign_fids(fptr, unesc_ptr)
+        compute_sizes_and_sort_objects(nptr, fptr, eptr)
+
+        root_size = nptr[root].enc_size
+        val_bytes = Bytes.new(root_size)
+        write_node(root, val_bytes.to_unsafe, nptr, fptr, eptr, unesc_ptr)
+        {meta_bytes, val_bytes}
+      end
+
+      @[AlwaysInline]
+      private def nodes_ptr : Pointer(JNode)
+        if h = @nodes_heap
+          h.to_unsafe
+        else
+          @nodes_inline_ptr
+        end
+      end
+
+      @[AlwaysInline]
+      private def fields_ptr : Pointer(JField)
+        if h = @fields_heap
+          h.to_unsafe
+        else
+          @fields_inline_ptr
+        end
+      end
+
+      @[AlwaysInline]
+      private def elems_ptr : Pointer(Int32)
+        if h = @elems_heap
+          h.to_unsafe
+        else
+          @elems_inline_ptr
+        end
+      end
+
+      @[AlwaysInline]
+      private def push_node(node : JNode) : Int32
+        idx = @nodes_len
+        if h = @nodes_heap
+          h << node
+        elsif idx < INLINE_CAP
+          @nodes_inline_ptr[idx] = node
+        else
+          h = Array(JNode).new(INLINE_CAP * 2)
+          INLINE_CAP.times { |i| h << @nodes_inline_ptr[i] }
+          h << node
+          @nodes_heap = h
+        end
+        @nodes_len = idx + 1
+        idx
+      end
+
+      private def append_fields(src : Pointer(JField), count : Int32) : Int32
+        start = @fields_len
+        return start if count == 0
+        needed = start + count
+        if h = @fields_heap
+          count.times { |i| h << src[i] }
+        elsif needed <= INLINE_CAP
+          (@fields_inline_ptr + start).copy_from(src, count)
+        else
+          cap = Math.max(INLINE_CAP * 2, needed)
+          h = Array(JField).new(cap)
+          start.times { |i| h << @fields_inline_ptr[i] }
+          count.times { |i| h << src[i] }
+          @fields_heap = h
+        end
+        @fields_len = needed
+        start
+      end
+
+      private def append_elems(src : Pointer(Int32), count : Int32) : Int32
+        start = @elems_len
+        return start if count == 0
+        needed = start + count
+        if h = @elems_heap
+          count.times { |i| h << src[i] }
+        elsif needed <= INLINE_CAP
+          (@elems_inline_ptr + start).copy_from(src, count)
+        else
+          cap = Math.max(INLINE_CAP * 2, needed)
+          h = Array(Int32).new(cap)
+          start.times { |i| h << @elems_inline_ptr[i] }
+          count.times { |i| h << src[i] }
+          @elems_heap = h
+        end
+        @elems_len = needed
+        start
+      end
+
+      @[AlwaysInline]
+      private def skip_ws : Nil
+        while @pos < @len
+          b = @ptr[@pos]
+          break unless b == 0x20_u8 || b == 0x09_u8 || b == 0x0A_u8 || b == 0x0D_u8
+          @pos += 1
+        end
+      end
+
+      private def parse_value : Int32
+        skip_ws
+        if @pos >= @len
+          raise JSON::ParseException.new("Unexpected end of JSON value", 1, @pos + 1)
+        end
+
+        b = @ptr[@pos]
+        case b
+        when '{'.ord.to_u8
+          parse_object
+        when '['.ord.to_u8
+          parse_array
+        when '"'.ord.to_u8
+          off, slen, is_unesc = parse_string_raw
+          flagged_len = is_unesc ? (slen | UNESC_FLAG_MASK) : slen
+          push_node(JNode.new(JKind::Str, off, flagged_len))
+        when 't'.ord.to_u8
+          if @pos + 4 <= @len && @ptr[@pos + 1] == 'r'.ord.to_u8 && @ptr[@pos + 2] == 'u'.ord.to_u8 && @ptr[@pos + 3] == 'e'.ord.to_u8
+            @pos += 4
+            push_node(JNode.new(JKind::True))
+          else
+            raise JSON::ParseException.new("Invalid JSON literal", 1, @pos + 1)
+          end
+        when 'f'.ord.to_u8
+          if @pos + 5 <= @len && @ptr[@pos + 1] == 'a'.ord.to_u8 && @ptr[@pos + 2] == 'l'.ord.to_u8 && @ptr[@pos + 3] == 's'.ord.to_u8 && @ptr[@pos + 4] == 'e'.ord.to_u8
+            @pos += 5
+            push_node(JNode.new(JKind::False))
+          else
+            raise JSON::ParseException.new("Invalid JSON literal", 1, @pos + 1)
+          end
+        when 'n'.ord.to_u8
+          if @pos + 4 <= @len && @ptr[@pos + 1] == 'u'.ord.to_u8 && @ptr[@pos + 2] == 'l'.ord.to_u8 && @ptr[@pos + 3] == 'l'.ord.to_u8
+            @pos += 4
+            push_node(JNode.new(JKind::Null))
+          else
+            raise JSON::ParseException.new("Invalid JSON literal", 1, @pos + 1)
+          end
+        when '-'.ord.to_u8, '0'.ord.to_u8..'9'.ord.to_u8
+          parse_number
+        else
+          raise JSON::ParseException.new("Unexpected JSON byte 0x#{b.to_s(16)}", 1, @pos + 1)
+        end
+      end
+
+      private def parse_object : Int32
+        @depth += 1
+        if @depth > MAX_DEPTH
+          raise VariantError.new("JSON nesting depth exceeds maximum (#{MAX_DEPTH})")
+        end
+        @pos += 1 # skip '{'
+        node_idx = push_node(JNode.new(JKind::Object))
+
+        skip_ws
+        if @pos < @len && @ptr[@pos] == '}'.ord.to_u8
+          @pos += 1
+          @depth -= 1
+          return node_idx
+        end
+
+        local_buf = uninitialized StaticArray(JField, 8)
+        overflow : Array(JField)? = nil
+        count = 0
+
+        loop do
+          skip_ws
+          unless @pos < @len && @ptr[@pos] == '"'.ord.to_u8
+            raise JSON::ParseException.new("Expected JSON object key string", 1, @pos + 1)
+          end
+          k_off, k_len, k_unesc = parse_string_raw
+          skip_ws
+          unless @pos < @len && @ptr[@pos] == ':'.ord.to_u8
+            raise JSON::ParseException.new("Expected ':' after JSON object key", 1, @pos + 1)
+          end
+          @pos += 1
+
+          val_idx = parse_value
+          fld = JField.new(k_off, k_len, k_unesc, val_idx, 0)
+          if ov = overflow
+            ov << fld
+          elsif count < LOCAL_OBJ_CAP
+            local_buf.to_unsafe[count] = fld
+          else
+            ov = Array(JField).new(LOCAL_OBJ_CAP * 2)
+            LOCAL_OBJ_CAP.times { |i| ov << local_buf.to_unsafe[i] }
+            ov << fld
+            overflow = ov
+          end
+          count += 1
+
+          skip_ws
+          if @pos >= @len
+            raise JSON::ParseException.new("Unterminated JSON object", 1, @pos + 1)
+          end
+          sep = @ptr[@pos]
+          if sep == ','.ord.to_u8
+            @pos += 1
+          elsif sep == '}'.ord.to_u8
+            @pos += 1
+            break
+          else
+            raise JSON::ParseException.new("Expected ',' or '}' in JSON object", 1, @pos + 1)
+          end
+        end
+
+        start = if ov = overflow
+                  append_fields(ov.to_unsafe, count)
+                else
+                  append_fields(local_buf.to_unsafe, count)
+                end
+
+        np = nodes_ptr + node_idx
+        np.value = JNode.new(JKind::Object, start, count)
+        @depth -= 1
+        node_idx
+      end
+
+      private def parse_array : Int32
+        @depth += 1
+        if @depth > MAX_DEPTH
+          raise VariantError.new("JSON nesting depth exceeds maximum (#{MAX_DEPTH})")
+        end
+        @pos += 1 # skip '['
+        node_idx = push_node(JNode.new(JKind::Array))
+
+        skip_ws
+        if @pos < @len && @ptr[@pos] == ']'.ord.to_u8
+          @pos += 1
+          @depth -= 1
+          return node_idx
+        end
+
+        local_buf = uninitialized StaticArray(Int32, 16)
+        overflow : Array(Int32)? = nil
+        count = 0
+
+        loop do
+          el_idx = parse_value
+          if ov = overflow
+            ov << el_idx
+          elsif count < LOCAL_ARR_CAP
+            local_buf.to_unsafe[count] = el_idx
+          else
+            ov = Array(Int32).new(LOCAL_ARR_CAP * 2)
+            LOCAL_ARR_CAP.times { |i| ov << local_buf.to_unsafe[i] }
+            ov << el_idx
+            overflow = ov
+          end
+          count += 1
+
+          skip_ws
+          if @pos >= @len
+            raise JSON::ParseException.new("Unterminated JSON array", 1, @pos + 1)
+          end
+          sep = @ptr[@pos]
+          if sep == ','.ord.to_u8
+            @pos += 1
+          elsif sep == ']'.ord.to_u8
+            @pos += 1
+            break
+          else
+            raise JSON::ParseException.new("Expected ',' or ']' in JSON array", 1, @pos + 1)
+          end
+        end
+
+        start = if ov = overflow
+                  append_elems(ov.to_unsafe, count)
+                else
+                  append_elems(local_buf.to_unsafe, count)
+                end
+
+        np = nodes_ptr + node_idx
+        np.value = JNode.new(JKind::Array, start, count)
+        @depth -= 1
+        node_idx
+      end
+
+      @[AlwaysInline]
+      private def parse_string_raw : {Int32, Int32, Bool}
+        @pos += 1 # skip opening '"'
+        start = @pos
+        while @pos < @len
+          b = @ptr[@pos]
+          if b == '"'.ord.to_u8
+            slen = @pos - start
+            @pos += 1
+            return {start, slen, false}
+          elsif b == '\\'.ord.to_u8
+            return parse_string_escaped(start)
+          elsif b < 0x20_u8
+            raise JSON::ParseException.new("Unescaped control character in JSON string", 1, @pos + 1)
+          end
+          @pos += 1
+        end
+        raise JSON::ParseException.new("Unterminated JSON string", 1, @pos + 1)
+      end
+
+      private def parse_string_escaped(start : Int32) : {Int32, Int32, Bool}
+        buf = @unescaped ||= Array(UInt8).new(64)
+        out_start = buf.size
+        prefix_len = @pos - start
+        if prefix_len > 0
+          i = start
+          while i < @pos
+            buf << @ptr[i]
+            i += 1
+          end
+        end
+
+        while @pos < @len
+          b = @ptr[@pos]
+          @pos += 1
+          if b == '"'.ord.to_u8
+            return {out_start, buf.size - out_start, true}
+          elsif b == '\\'.ord.to_u8
+            if @pos >= @len
+              raise JSON::ParseException.new("Unterminated escape in JSON string", 1, @pos + 1)
+            end
+            esc = @ptr[@pos]
+            @pos += 1
+            case esc
+            when '"'.ord.to_u8  then buf << '"'.ord.to_u8
+            when '\\'.ord.to_u8 then buf << '\\'.ord.to_u8
+            when '/'.ord.to_u8  then buf << '/'.ord.to_u8
+            when 'b'.ord.to_u8  then buf << 0x08_u8
+            when 'f'.ord.to_u8  then buf << 0x0C_u8
+            when 'n'.ord.to_u8  then buf << 0x0A_u8
+            when 'r'.ord.to_u8  then buf << 0x0D_u8
+            when 't'.ord.to_u8  then buf << 0x09_u8
+            when 'u'.ord.to_u8
+              cp = read_hex4
+              if cp >= 0xD800_u32 && cp <= 0xDBFF_u32
+                if @pos + 6 <= @len && @ptr[@pos] == '\\'.ord.to_u8 && @ptr[@pos + 1] == 'u'.ord.to_u8
+                  @pos += 2
+                  lo = read_hex4
+                  if lo >= 0xDC00_u32 && lo <= 0xDFFF_u32
+                    cp = 0x10000_u32 + ((cp - 0xD800_u32) << 10) + (lo - 0xDC00_u32)
+                  else
+                    raise JSON::ParseException.new("Invalid low surrogate in JSON string", 1, @pos + 1)
+                  end
+                else
+                  raise JSON::ParseException.new("Unpaired high surrogate in JSON string", 1, @pos + 1)
+                end
+              end
+              append_utf8_codepoint(buf, cp)
+            else
+              raise JSON::ParseException.new("Invalid JSON escape sequence", 1, @pos + 1)
+            end
+          elsif b < 0x20_u8
+            raise JSON::ParseException.new("Unescaped control character in JSON string", 1, @pos + 1)
+          else
+            buf << b
+          end
+        end
+        raise JSON::ParseException.new("Unterminated JSON string", 1, @pos + 1)
+      end
+
+      private def read_hex4 : UInt32
+        if @pos + 4 > @len
+          raise JSON::ParseException.new("Truncated \\uXXXX escape in JSON string", 1, @pos + 1)
+        end
+        val = 0_u32
+        4.times do
+          b = @ptr[@pos]
+          @pos += 1
+          digit = if b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8
+                    (b - '0'.ord.to_u8).to_u32
+                  elsif b >= 'a'.ord.to_u8 && b <= 'f'.ord.to_u8
+                    (b - 'a'.ord.to_u8 + 10).to_u32
+                  elsif b >= 'A'.ord.to_u8 && b <= 'F'.ord.to_u8
+                    (b - 'A'.ord.to_u8 + 10).to_u32
+                  else
+                    raise JSON::ParseException.new("Invalid hex digit in \\uXXXX escape", 1, @pos)
+                  end
+          val = (val << 4) | digit
+        end
+        val
+      end
+
+      private def append_utf8_codepoint(buf : Array(UInt8), cp : UInt32) : Nil
+        if cp <= 0x7F_u32
+          buf << cp.to_u8
+        elsif cp <= 0x7FF_u32
+          buf << (0xC0_u32 | (cp >> 6)).to_u8
+          buf << (0x80_u32 | (cp & 0x3F_u32)).to_u8
+        elsif cp <= 0xFFFF_u32
+          buf << (0xE0_u32 | (cp >> 12)).to_u8
+          buf << (0x80_u32 | ((cp >> 6) & 0x3F_u32)).to_u8
+          buf << (0x80_u32 | (cp & 0x3F_u32)).to_u8
+        else
+          buf << (0xF0_u32 | (cp >> 18)).to_u8
+          buf << (0x80_u32 | ((cp >> 12) & 0x3F_u32)).to_u8
+          buf << (0x80_u32 | ((cp >> 6) & 0x3F_u32)).to_u8
+          buf << (0x80_u32 | (cp & 0x3F_u32)).to_u8
+        end
+      end
+
+      private def parse_number : Int32
+        num_start = @pos
+        neg = false
+        if @ptr[@pos] == '-'.ord.to_u8
+          neg = true
+          @pos += 1
+        end
+
+        if @pos >= @len
+          raise JSON::ParseException.new("Invalid JSON number", 1, @pos + 1)
+        end
+
+        first = @ptr[@pos]
+        unless first >= '0'.ord.to_u8 && first <= '9'.ord.to_u8
+          raise JSON::ParseException.new("Invalid JSON number", 1, @pos + 1)
+        end
+
+        u = (first - '0'.ord.to_u8).to_u64
+        @pos += 1
+        overflow = false
+
+        if first == '0'.ord.to_u8
+          if @pos < @len
+            nb = @ptr[@pos]
+            if nb >= '0'.ord.to_u8 && nb <= '9'.ord.to_u8
+              raise JSON::ParseException.new("Leading zero in JSON number", 1, @pos + 1)
+            end
+          end
+        else
+          while @pos < @len
+            b = @ptr[@pos]
+            break unless b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8
+            d = (b - '0'.ord.to_u8).to_u64
+            if !overflow
+              if u <= 1_844_674_407_370_955_160_u64
+                u = u &* 10_u64 &+ d
+              else
+                overflow = true
+              end
+            end
+            @pos += 1
+          end
+        end
+
+        is_float = false
+        frac_digits = 0
+        if @pos < @len && @ptr[@pos] == '.'.ord.to_u8
+          is_float = true
+          @pos += 1
+          frac_start = @pos
+          while @pos < @len
+            b = @ptr[@pos]
+            break unless b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8
+            d = (b - '0'.ord.to_u8).to_u64
+            if !overflow
+              if u <= 900_719_925_474_098_u64
+                u = u &* 10_u64 &+ d
+              else
+                overflow = true
+              end
+            end
+            frac_digits += 1
+            @pos += 1
+          end
+          if @pos == frac_start
+            raise JSON::ParseException.new("Expected fractional digits in JSON number", 1, @pos + 1)
+          end
+        end
+
+        has_exp = false
+        if @pos < @len && (@ptr[@pos] == 'e'.ord.to_u8 || @ptr[@pos] == 'E'.ord.to_u8)
+          is_float = true
+          has_exp = true
+          @pos += 1
+          if @pos < @len && (@ptr[@pos] == '+'.ord.to_u8 || @ptr[@pos] == '-'.ord.to_u8)
+            @pos += 1
+          end
+          exp_start = @pos
+          while @pos < @len && @ptr[@pos] >= '0'.ord.to_u8 && @ptr[@pos] <= '9'.ord.to_u8
+            @pos += 1
+          end
+          if @pos == exp_start
+            raise JSON::ParseException.new("Expected exponent digits in JSON number", 1, @pos + 1)
+          end
+        end
+
+        if !is_float
+          if !overflow
+            if neg
+              if u <= 9_223_372_036_854_775_807_u64
+                return push_node(JNode.new(JKind::Int, val: -(u.to_i64)))
+              elsif u == 9_223_372_036_854_775_808_u64
+                return push_node(JNode.new(JKind::Int, val: Int64::MIN))
+              end
+            elsif u <= 9_223_372_036_854_775_807_u64
+              return push_node(JNode.new(JKind::Int, val: u.to_i64))
+            end
+          end
+          f = parse_float_strtod(num_start, @pos)
+          return push_node(JNode.new(JKind::Float, val: f.unsafe_as(Int64)))
+        end
+
+        if !has_exp && !overflow && u <= 9_007_199_254_740_991_u64 && frac_digits <= 22
+          f = u.to_f64 / POW10.unsafe_fetch(frac_digits)
+          f = -f if neg
+          return push_node(JNode.new(JKind::Float, val: f.unsafe_as(Int64)))
+        end
+
+        f = parse_float_strtod(num_start, @pos)
+        push_node(JNode.new(JKind::Float, val: f.unsafe_as(Int64)))
+      end
+
+      private def parse_float_strtod(start : Int32, finish : Int32) : Float64
+        n = finish - start
+        if n < 64
+          buf = uninitialized StaticArray(UInt8, 64)
+          buf.to_unsafe.copy_from(@ptr + start, n)
+          buf.to_unsafe[n] = 0_u8
+          LibC.strtod(buf.to_unsafe.as(LibC::Char*), nil)
+        else
+          String.new(Bytes.new(@ptr + start, n)).to_f64
+        end
+      end
+
+      @[AlwaysInline]
+      protected def self.field_key_ptr_len(f : JField, src_ptr : Pointer(UInt8), unesc_ptr : Pointer(UInt8)) : {Pointer(UInt8), Int32}
+        if f.key_unesc
+          {unesc_ptr + f.key_off, f.key_len}
+        else
+          {src_ptr + f.key_off, f.key_len}
+        end
+      end
+
+      @[AlwaysInline]
+      protected def self.compare_field_keys(a : JField, b : JField, src_ptr : Pointer(UInt8), unesc_ptr : Pointer(UInt8)) : Int32
+        ap, alen = field_key_ptr_len(a, src_ptr, unesc_ptr)
+        bp, blen = field_key_ptr_len(b, src_ptr, unesc_ptr)
+        min_len = alen < blen ? alen : blen
+        if min_len > 0
+          a0 = ap[0]
+          b0 = bp[0]
+          return a0 < b0 ? -1 : 1 if a0 != b0
+          if min_len > 1
+            cmp = LibC.memcmp((ap + 1).as(Void*), (bp + 1).as(Void*), (min_len - 1).to_u64)
+            return cmp < 0 ? -1 : 1 if cmp != 0
+          end
+        end
+        alen <=> blen
+      end
+
+      private def build_metadata_and_assign_fids(fptr : Pointer(JField), unesc_ptr : Pointer(UInt8)) : Bytes
+        n = @fields_len
+        return VariantMetadata::EMPTY_BYTES if n == 0
+        src_ptr = @ptr
+
+        if n <= INLINE_CAP
+          order_inline = uninitialized StaticArray(Int32, 64)
+          uniq_inline = uninitialized StaticArray(Int32, 64)
+          optr = order_inline.to_unsafe
+          uptr = uniq_inline.to_unsafe
+          i = 0
+          while i < n
+            optr[i] = i
+            i += 1
+          end
+          sort_key_order_inline(optr, n, fptr, src_ptr, unesc_ptr)
+          build_metadata_from_sorted_order(optr, uptr, n, fptr, src_ptr, unesc_ptr)
+        else
+          order_heap = Array(Int32).new(n) { |i| i }
+          order_heap.sort! { |ia, ib| FastJsonEncoder.compare_field_keys(fptr[ia], fptr[ib], src_ptr, unesc_ptr) }
+          uniq_heap = Array(Int32).new(n, 0)
+          build_metadata_from_sorted_order(order_heap.to_unsafe, uniq_heap.to_unsafe, n, fptr, src_ptr, unesc_ptr)
+        end
+      end
+
+      private def sort_key_order_inline(optr : Pointer(Int32), n : Int32, fptr : Pointer(JField), src_ptr : Pointer(UInt8), unesc_ptr : Pointer(UInt8)) : Nil
+        # Insertion sort — optimal for small N (<= 64 keys), zero allocations
+        i = 1
+        while i < n
+          key_idx = optr[i]
+          key_f = fptr[key_idx]
+          j = i - 1
+          while j >= 0 && FastJsonEncoder.compare_field_keys(fptr[optr[j]], key_f, src_ptr, unesc_ptr) > 0
+            optr[j + 1] = optr[j]
+            j -= 1
+          end
+          optr[j + 1] = key_idx
+          i += 1
+        end
+      end
+
+      private def build_metadata_from_sorted_order(
+        optr : Pointer(Int32),
+        uptr : Pointer(Int32),
+        n : Int32,
+        fptr : Pointer(JField),
+        src_ptr : Pointer(UInt8),
+        unesc_ptr : Pointer(UInt8),
+      ) : Bytes
+        # Deduplicate sorted keys and assign dense field_ids directly into fptr
+        first_idx = optr[0]
+        first_f = fptr[first_idx]
+        first_f.field_id = 0
+        fptr[first_idx] = first_f
+        uptr[0] = first_idx
+        dict_size = 1
+        total_str_bytes = first_f.key_len.to_u64
+        prev_f = first_f
+
+        i = 1
+        while i < n
+          cur_idx = optr[i]
+          cur_f = fptr[cur_idx]
+          if FastJsonEncoder.compare_field_keys(prev_f, cur_f, src_ptr, unesc_ptr) == 0
+            cur_f.field_id = dict_size - 1
+            fptr[cur_idx] = cur_f
+          else
+            cur_f.field_id = dict_size
+            fptr[cur_idx] = cur_f
+            uptr[dict_size] = cur_idx
+            dict_size += 1
+            total_str_bytes += cur_f.key_len.to_u64
+            prev_f = cur_f
+          end
+          i += 1
+        end
+
+        max_num = Math.max(dict_size.to_u64, total_str_bytes)
+        if max_num > UInt32::MAX.to_u64
+          raise VariantError.new("VariantMetadata exceeds 4 GiB offset limit")
+        end
+
+        off_size = BinaryUtil.byte_width_for(max_num.to_u32)
+        header = VERSION | 0x10_u8 | (((off_size - 1).to_u8 & 0x03_u8) << 6)
+        meta_size = 1 + off_size + (dict_size + 1) * off_size + total_str_bytes.to_i32
+        meta = Bytes.new(meta_size)
+        p = meta.to_unsafe
+        p[0] = header
+        p += 1
+        p = BinaryUtil.write_uint_le_ptr(p, dict_size.to_u32, off_size)
+
+        cur_off = 0_u32
+        p = BinaryUtil.write_uint_le_ptr(p, cur_off, off_size)
+        k = 0
+        while k < dict_size
+          cur_off += fptr[uptr[k]].key_len.to_u32
+          p = BinaryUtil.write_uint_le_ptr(p, cur_off, off_size)
+          k += 1
+        end
+
+        k = 0
+        while k < dict_size
+          kp, klen = FastJsonEncoder.field_key_ptr_len(fptr[uptr[k]], src_ptr, unesc_ptr)
+          if klen > 0
+            p.copy_from(kp, klen)
+            p += klen
+          end
+          k += 1
+        end
+
+        meta
+      end
+
+      private def compute_sizes_and_sort_objects(nptr : Pointer(JNode), fptr : Pointer(JField), eptr : Pointer(Int32)) : Nil
+        # Nodes are allocated pre-order (child index > parent index), so reverse
+        # iteration is guaranteed bottom-up post-order with zero recursion!
+        ni = @nodes_len - 1
+        while ni >= 0
+          node = nptr[ni]
+          case node.kind
+          when JKind::Null, JKind::True, JKind::False
+            node.enc_size = 1
+          when JKind::Int
+            v = node.val
+            node.enc_size = if v >= Int8::MIN && v <= Int8::MAX
+                              2
+                            elsif v >= Int16::MIN && v <= Int16::MAX
+                              3
+                            elsif v >= Int32::MIN && v <= Int32::MAX
+                              5
+                            else
+                              9
+                            end
+          when JKind::Float
+            node.enc_size = 9
+          when JKind::Str
+            slen = node.b & ~UNESC_FLAG_MASK
+            node.enc_size = slen <= VariantEncoder::SHORT_STRING_MAX_BYTES ? (1 + slen) : (5 + slen)
+          when JKind::Array
+            start = node.a
+            count = node.b
+            total_bytes = 0_u32
+            k = 0
+            while k < count
+              total_bytes += nptr[eptr[start + k]].enc_size.to_u32
+              k += 1
+            end
+            off_w = BinaryUtil.byte_width_for(total_bytes)
+            hdr_cnt = count > 0xFF ? 4 : 1
+            node.aux = total_bytes.to_i32
+            node.enc_size = 1 + hdr_cnt + (count + 1) * off_w + total_bytes.to_i32
+          when JKind::Object
+            start = node.a
+            count = node.b
+            if count > 1
+              sort_object_fields_stably(fptr + start, count)
+              # Compact duplicate keys in same object (last occurrence wins)
+              w = 0
+              k = 0
+              while k < count
+                cur = fptr[start + k]
+                if w > 0 && fptr[start + w - 1].field_id == cur.field_id
+                  fptr[start + w - 1] = cur
+                else
+                  fptr[start + w] = cur
+                  w += 1
+                end
+                k += 1
+              end
+              count = w
+              node.b = count
+            end
+            max_fid = count > 0 ? fptr[start + count - 1].field_id.to_u32 : 0_u32
+            total_bytes = 0_u32
+            k = 0
+            while k < count
+              total_bytes += nptr[fptr[start + k].val_node].enc_size.to_u32
+              k += 1
+            end
+            fid_w = BinaryUtil.byte_width_for(max_fid)
+            off_w = BinaryUtil.byte_width_for(total_bytes)
+            hdr_cnt = count > 0xFF ? 4 : 1
+            node.val = max_fid.to_i64
+            node.aux = total_bytes.to_i32
+            node.enc_size = 1 + hdr_cnt + count * fid_w + (count + 1) * off_w + total_bytes.to_i32
+          end
+          nptr[ni] = node
+          ni -= 1
+        end
+      end
+
+      private def sort_object_fields_stably(base : Pointer(JField), count : Int32) : Nil
+        if count <= 32
+          i = 1
+          while i < count
+            cur = base[i]
+            cur_fid = cur.field_id
+            j = i - 1
+            while j >= 0 && base[j].field_id > cur_fid
+              base[j + 1] = base[j]
+              j -= 1
+            end
+            base[j + 1] = cur
+            i += 1
+          end
+        else
+          # Stable O(N log N) sort via index tie-breaking for wide objects (> 32 fields)
+          idxs = Array(Int32).new(count) { |i| i }
+          idxs.sort! do |a, b|
+            cmp = base[a].field_id <=> base[b].field_id
+            cmp == 0 ? (a <=> b) : cmp
+          end
+          tmp = Array(JField).new(count) { |i| base[idxs.unsafe_fetch(i)] }
+          base.copy_from(tmp.to_unsafe, count)
+        end
+      end
+
+      private def write_node(
+        node_idx : Int32,
+        p : Pointer(UInt8),
+        nptr : Pointer(JNode),
+        fptr : Pointer(JField),
+        eptr : Pointer(Int32),
+        unesc_ptr : Pointer(UInt8),
+      ) : Pointer(UInt8)
+        node = nptr[node_idx]
+        case node.kind
+        when JKind::Null
+          p[0] = (PrimitiveType::Null.value << 2) | BasicType::Primitive.value
+          p + 1
+        when JKind::True
+          p[0] = (PrimitiveType::BooleanTrue.value << 2) | BasicType::Primitive.value
+          p + 1
+        when JKind::False
+          p[0] = (PrimitiveType::BooleanFalse.value << 2) | BasicType::Primitive.value
+          p + 1
+        when JKind::Int
+          v = node.val
+          if v >= Int8::MIN && v <= Int8::MAX
+            p[0] = (PrimitiveType::Int8.value << 2) | BasicType::Primitive.value
+            p[1] = v.to_i8.to_u8!
+            p + 2
+          elsif v >= Int16::MIN && v <= Int16::MAX
+            p[0] = (PrimitiveType::Int16.value << 2) | BasicType::Primitive.value
+            IO::ByteFormat::LittleEndian.encode(v.to_i16, Bytes.new(p + 1, 2))
+            p + 3
+          elsif v >= Int32::MIN && v <= Int32::MAX
+            p[0] = (PrimitiveType::Int32.value << 2) | BasicType::Primitive.value
+            IO::ByteFormat::LittleEndian.encode(v.to_i32, Bytes.new(p + 1, 4))
+            p + 5
+          else
+            p[0] = (PrimitiveType::Int64.value << 2) | BasicType::Primitive.value
+            IO::ByteFormat::LittleEndian.encode(v, Bytes.new(p + 1, 8))
+            p + 9
+          end
+        when JKind::Float
+          p[0] = (PrimitiveType::Double.value << 2) | BasicType::Primitive.value
+          IO::ByteFormat::LittleEndian.encode(node.val, Bytes.new(p + 1, 8))
+          p + 9
+        when JKind::Str
+          is_unesc = (node.b & UNESC_FLAG_MASK) != 0
+          slen = node.b & ~UNESC_FLAG_MASK
+          src = is_unesc ? (unesc_ptr + node.a) : (@ptr + node.a)
+          if slen <= VariantEncoder::SHORT_STRING_MAX_BYTES
+            p[0] = ((slen.to_u8) << 2) | BasicType::ShortString.value
+            p += 1
+            if slen > 0
+              p.copy_from(src, slen)
+              p += slen
+            end
+            p
+          else
+            p[0] = (PrimitiveType::String.value << 2) | BasicType::Primitive.value
+            IO::ByteFormat::LittleEndian.encode(slen.to_u32, Bytes.new(p + 1, 4))
+            p += 5
+            if slen > 0
+              p.copy_from(src, slen)
+              p += slen
+            end
+            p
+          end
+        when JKind::Array
+          start = node.a
+          count = node.b
+          total_bytes = node.aux.to_u32
+          off_w = BinaryUtil.byte_width_for(total_bytes)
+          is_large = count > 0xFF
+          vheader = (((off_w - 1) & 0x03) | (is_large ? 0x04 : 0x00)).to_u8
+          p[0] = (vheader << 2) | BasicType::Array.value
+          p += 1
+          if is_large
+            IO::ByteFormat::LittleEndian.encode(count.to_u32, Bytes.new(p, 4))
+            p += 4
+          else
+            p[0] = count.to_u8
+            p += 1
+          end
+          cur_off = 0_u32
+          p = BinaryUtil.write_uint_le_ptr(p, cur_off, off_w)
+          k = 0
+          while k < count
+            cur_off += nptr[eptr[start + k]].enc_size.to_u32
+            p = BinaryUtil.write_uint_le_ptr(p, cur_off, off_w)
+            k += 1
+          end
+          k = 0
+          while k < count
+            p = write_node(eptr[start + k], p, nptr, fptr, eptr, unesc_ptr)
+            k += 1
+          end
+          p
+        when JKind::Object
+          start = node.a
+          count = node.b
+          max_fid = node.val.to_u32
+          total_bytes = node.aux.to_u32
+          fid_w = BinaryUtil.byte_width_for(max_fid)
+          off_w = BinaryUtil.byte_width_for(total_bytes)
+          is_large = count > 0xFF
+          vheader = (((off_w - 1) & 0x03) | (((fid_w - 1) & 0x03) << 2) | (is_large ? 0x10 : 0x00)).to_u8
+          p[0] = (vheader << 2) | BasicType::Object.value
+          p += 1
+          if is_large
+            IO::ByteFormat::LittleEndian.encode(count.to_u32, Bytes.new(p, 4))
+            p += 4
+          else
+            p[0] = count.to_u8
+            p += 1
+          end
+          k = 0
+          while k < count
+            p = BinaryUtil.write_uint_le_ptr(p, fptr[start + k].field_id.to_u32, fid_w)
+            k += 1
+          end
+          cur_off = 0_u32
+          p = BinaryUtil.write_uint_le_ptr(p, cur_off, off_w)
+          k = 0
+          while k < count
+            cur_off += nptr[fptr[start + k].val_node].enc_size.to_u32
+            p = BinaryUtil.write_uint_le_ptr(p, cur_off, off_w)
+            k += 1
+          end
+          k = 0
+          while k < count
+            p = write_node(fptr[start + k].val_node, p, nptr, fptr, eptr, unesc_ptr)
+            k += 1
+          end
+          p
+        else
+          p
+        end
       end
     end
   end

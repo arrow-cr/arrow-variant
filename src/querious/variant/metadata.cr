@@ -49,6 +49,30 @@ module Querious
       end
 
       @[AlwaysInline]
+      def write_uint_le_ptr(ptr : Pointer(UInt8), value : UInt32, width : Int32) : Pointer(UInt8)
+        case width
+        when 1
+          ptr[0] = (value & 0xFF_u32).to_u8
+          ptr + 1
+        when 2
+          ptr[0] = (value & 0xFF_u32).to_u8
+          ptr[1] = ((value >> 8) & 0xFF_u32).to_u8
+          ptr + 2
+        when 3
+          ptr[0] = (value & 0xFF_u32).to_u8
+          ptr[1] = ((value >> 8) & 0xFF_u32).to_u8
+          ptr[2] = ((value >> 16) & 0xFF_u32).to_u8
+          ptr + 3
+        else
+          ptr[0] = (value & 0xFF_u32).to_u8
+          ptr[1] = ((value >> 8) & 0xFF_u32).to_u8
+          ptr[2] = ((value >> 16) & 0xFF_u32).to_u8
+          ptr[3] = ((value >> 24) & 0xFF_u32).to_u8
+          ptr + 4
+        end
+      end
+
+      @[AlwaysInline]
       def write_uint_le(io : IO, value : UInt32, width : Int32) : Nil
         case width
         when 1
@@ -110,6 +134,41 @@ module Querious
 
       def self.empty : VariantMetadata
         new(EMPTY_BYTES)
+      end
+
+      # Builds a v1 metadata buffer from an already-sorted, unique array of field names.
+      def self.build_presorted(list : Array(String)) : VariantMetadata
+        return empty if list.empty?
+
+        total_str_bytes = 0_u64
+        list.each { |s| total_str_bytes += s.bytesize.to_u64 }
+        max_num = Math.max(list.size.to_u64, total_str_bytes)
+        if max_num > UInt32::MAX.to_u64
+          raise VariantError.new("VariantMetadata exceeds 4 GiB offset limit")
+        end
+
+        offset_size = BinaryUtil.byte_width_for(max_num.to_u32)
+        header = VERSION | 0x10_u8 | (((offset_size - 1).to_u8 & 0x03_u8) << 6)
+        buf_size = 1 + offset_size + (list.size + 1) * offset_size + total_str_bytes.to_i32
+        buf = Bytes.new(buf_size)
+        p = buf.to_unsafe
+        p[0] = header
+        p += 1
+        p = BinaryUtil.write_uint_le_ptr(p, list.size.to_u32, offset_size)
+        cur = 0_u32
+        p = BinaryUtil.write_uint_le_ptr(p, cur, offset_size)
+        list.each do |s|
+          cur += s.bytesize.to_u32
+          p = BinaryUtil.write_uint_le_ptr(p, cur, offset_size)
+        end
+        list.each do |s|
+          sz = s.bytesize
+          if sz > 0
+            p.copy_from(s.to_unsafe, sz)
+            p += sz
+          end
+        end
+        new(buf)
       end
 
       # Builds a canonical sorted, deduplicated v1 metadata buffer from `names`.

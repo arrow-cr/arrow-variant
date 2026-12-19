@@ -40,12 +40,22 @@ module Querious
           n = arr.length
           builder = Columnar::BinaryViewArrayBuilder.new(n, pool: pool)
           begin
-            n.times do |i|
-              s = read_string_arg(arr, i)
-              if s.nil?
-                builder.append_null
-              else
-                builder.append(VariantEncoder.encode_json_blob(s))
+            if arr.is_a?(Columnar::Utf8ViewArray)
+              n.times do |i|
+                if arr.null?(i)
+                  builder.append_null
+                else
+                  builder.append(VariantEncoder.encode_json_blob(arr.raw_bytes(i)))
+                end
+              end
+            else
+              n.times do |i|
+                s = read_string_arg(arr, i)
+                if s.nil?
+                  builder.append_null
+                else
+                  builder.append(VariantEncoder.encode_json_blob(s))
+                end
               end
             end
             builder.finish

@@ -178,6 +178,38 @@ describe Querious::Variant do
       # Lossless JSON round-trip
       JSON.parse(ref.to_json).should eq(JSON.parse(json))
     end
+
+    it "fast JSON encoder matches DOM encoder byte-for-byte across escapes, surrogates, edge numbers, duplicate keys, and wide containers" do
+      cases = [
+        %({}),
+        %([]),
+        %(null),
+        %(true),
+        %(false),
+        %(-9223372036854775808),
+        %(9223372036854775807),
+        %({"esc":"line1\\nline2\\t\\"quoted\\"\\\\slash\\/\\b\\f\\r","uni":"\\u00e9\\uD83D\\uDE80","k\\"1":1.25e2,"neg":-0.0,"big_f":3.141592653589793}),
+        %({"dup":1,"other":"ok","dup":2}),
+        JSON.build do |j|
+          j.object do
+            300.times { |i| j.field("k_%03d" % i, i) }
+            j.field("arr") { j.array { 300.times { |i| j.number(i) } } }
+          end
+        end,
+      ]
+      cases.each do |doc|
+        m_fast, v_fast = Querious::Variant::VariantEncoder.encode_json(doc)
+        m_dom, v_dom = Querious::Variant::VariantEncoder.encode_json_any(JSON.parse(doc))
+        m_fast.should eq(m_dom)
+        v_fast.should eq(v_dom)
+        JSON.parse(Querious::Variant::VariantRef.new(m_fast, v_fast).to_json).should eq(JSON.parse(doc))
+      end
+
+      expect_raises(JSON::ParseException) { Querious::Variant::VariantEncoder.encode_json("") }
+      expect_raises(JSON::ParseException) { Querious::Variant::VariantEncoder.encode_json(%({"a":1,})) }
+      expect_raises(JSON::ParseException) { Querious::Variant::VariantEncoder.encode_json(%({"a":01})) }
+      expect_raises(JSON::ParseException) { Querious::Variant::VariantEncoder.encode_json(%({} trailing)) }
+    end
   end
 
   describe "VariantShredder & ShreddedVariantColumn" do

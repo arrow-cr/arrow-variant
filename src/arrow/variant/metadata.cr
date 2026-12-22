@@ -1,13 +1,13 @@
-require "querious-columnar"
+require "arrow-array"
 
-module Querious
+module Arrow
   # Pure-Crystal implementation of the Parquet / Apache Iceberg v3 Binary
   # `Variant` specification, zero-copy `VariantRef` navigation, columnar
-  # subcolumn shredding with zone-map pruning, and vectorized SQL Variant UDFs.
+  # subcolumn shredding with zone-map pruning, with lossless reconstruction.
   module Variant
     VERSION = 1_u8
 
-    class VariantError < ::Querious::Error
+    class VariantError < Arrow::Error
     end
 
     # Low-level unsigned little-endian variable-width (1..4 byte) integer helpers

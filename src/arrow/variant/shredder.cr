@@ -1,17 +1,17 @@
-require "querious-columnar"
+require "arrow-array"
 require "./metadata"
 require "./encoder"
 require "./ref"
 
-module Querious
+module Arrow
   module Variant
     # Specification for one shredded typed subcolumn extracted from a Variant column.
     struct ShreddedFieldSpec
       getter path : String
       getter segments : Array(String)
-      getter data_type : Columnar::DataType
+      getter data_type : Arrow::DataType
 
-      def initialize(path : String, @data_type : Columnar::DataType)
+      def initialize(path : String, @data_type : Arrow::DataType)
         @path = ShreddedFieldSpec.normalize_path(path)
         raise ArgumentError.new("Shredded field path cannot be empty") if @path.empty?
         @segments = @path.split('.')
@@ -32,7 +32,7 @@ module Querious
     # (`can_prune_eq?` / `can_prune_range?`) before decoding any row data.
     struct SubcolumnStats
       getter path : String
-      getter data_type : Columnar::DataType
+      getter data_type : Arrow::DataType
       getter null_count : Int32
       getter non_null_count : Int32
       getter? has_residual_fallback : Bool
@@ -47,7 +47,7 @@ module Querious
 
       def initialize(
         @path : String,
-        @data_type : Columnar::DataType,
+        @data_type : Arrow::DataType,
         @null_count : Int32,
         @non_null_count : Int32,
         @has_residual_fallback : Bool = false,
@@ -181,7 +181,7 @@ module Querious
     end
 
     # Columnar Parquet / Iceberg v3 shredded Variant representation combining:
-    # - Typed off-GC `Querious::Columnar` subcolumns (`Int64Array`, `Float64Array`,
+    # - Typed off-GC `Arrow` subcolumns (`Int64Array`, `Float64Array`,
     #   `Utf8ViewArray`, `BooleanArray`) for hot paths
     # - Per-subcolumn min/max zone-map statistics (`SubcolumnStats`)
     # - Residual unshredded binary `Variant` column (`BinaryViewArray`) so
@@ -191,9 +191,9 @@ module Querious
     class ShreddedVariantColumn
       getter length : Int32
       getter specs : Array(ShreddedFieldSpec)
-      getter subcolumns : Hash(String, Columnar::ColumnArray)
+      getter subcolumns : Hash(String, Arrow::ColumnArray)
       getter stats : Hash(String, SubcolumnStats)
-      getter residual : Columnar::BinaryViewArray
+      getter residual : Arrow::BinaryViewArray
 
       @row_nulls : Set(Int32)
       @released = false
@@ -201,16 +201,16 @@ module Querious
       def initialize(
         @length : Int32,
         @specs : Array(ShreddedFieldSpec),
-        @subcolumns : Hash(String, Columnar::ColumnArray),
+        @subcolumns : Hash(String, Arrow::ColumnArray),
         @stats : Hash(String, SubcolumnStats),
-        @residual : Columnar::BinaryViewArray,
+        @residual : Arrow::BinaryViewArray,
         @row_nulls : Set(Int32) = Set(Int32).new,
       )
       end
 
-      # Returns the typed `Columnar::ColumnArray` for `path` (e.g. `"user.id"` or `"$.user.id"`),
+      # Returns the typed `Arrow::ColumnArray` for `path` (e.g. `"user.id"` or `"$.user.id"`),
       # or `nil` if `path` was not shredded into a typed subcolumn.
-      def get_path_column(path : String) : Columnar::ColumnArray?
+      def get_path_column(path : String) : Arrow::ColumnArray?
         @subcolumns[ShreddedFieldSpec.normalize_path(path)]?
       end
 
@@ -293,12 +293,12 @@ module Querious
         @residual.release
       end
 
-      private def read_subcolumn_value(col : Columnar::ColumnArray, row : Int32) : VariantValue
+      private def read_subcolumn_value(col : Arrow::ColumnArray, row : Int32) : VariantValue
         case col
-        when Columnar::Int64Array    then VariantValue.new(col.raw_value(row))
-        when Columnar::Float64Array  then VariantValue.new(col.raw_value(row))
-        when Columnar::Utf8ViewArray then VariantValue.new(String.new(col.raw_bytes(row)))
-        when Columnar::BooleanArray  then VariantValue.new(col.raw_value(row))
+        when Arrow::Int64Array    then VariantValue.new(col.raw_value(row))
+        when Arrow::Float64Array  then VariantValue.new(col.raw_value(row))
+        when Arrow::Utf8ViewArray then VariantValue.new(String.new(col.raw_bytes(row)))
+        when Arrow::BooleanArray  then VariantValue.new(col.raw_value(row))
         else
           raise VariantError.new("Unsupported shredded subcolumn array: #{col.class}")
         end
@@ -351,7 +351,7 @@ module Querious
           end
         end
 
-        def inferred_type : Columnar::DataType?
+        def inferred_type : Arrow::DataType?
           return nil if @has_other
           kinds = 0
           kinds += 1 if @has_int || @has_float
@@ -360,13 +360,13 @@ module Querious
           return nil unless kinds == 1
 
           if @has_float
-            Columnar::DataType.float64
+            Arrow::DataType.float64
           elsif @has_int
-            Columnar::DataType.int64
+            Arrow::DataType.int64
           elsif @has_str
-            Columnar::DataType.utf8_view
+            Arrow::DataType.utf8_view
           elsif @has_bool
-            Columnar::DataType.boolean
+            Arrow::DataType.boolean
           else
             nil
           end
@@ -394,7 +394,7 @@ module Querious
         return [] of ShreddedFieldSpec if object_rows == 0
         min_count = Math.max(1, (object_rows.to_f64 * min_presence_ratio).ceil.to_i32)
 
-        candidates = [] of {String, Columnar::DataType, Int32}
+        candidates = [] of {String, Arrow::DataType, Int32}
         trackers.each do |path, tr|
           next if tr.count < min_count
           if dt = tr.inferred_type
@@ -414,11 +414,11 @@ module Querious
       end
 
       # Shreds an `Enumerable(Bytes?)` of framed `VariantBlob`s into typed
-      # `Querious::Columnar` subcolumns + residual `BinaryViewArray`.
+      # `Arrow` subcolumns + residual `BinaryViewArray`.
       def shred(
         blobs : Enumerable(Bytes?),
         schema : Array(ShreddedFieldSpec)? = nil,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         min_presence_ratio : Float64 = 0.5,
         max_fields : Int32 = 32,
         max_depth : Int32 = 2,
@@ -428,11 +428,11 @@ module Querious
         shred_rows(arr.size, specs, pool) { |i| arr[i] }
       end
 
-      # Shreds a `Columnar::BinaryViewArray` of framed `VariantBlob`s directly.
+      # Shreds a `Arrow::BinaryViewArray` of framed `VariantBlob`s directly.
       def shred(
-        col : Columnar::BinaryViewArray,
+        col : Arrow::BinaryViewArray,
         schema : Array(ShreddedFieldSpec)? = nil,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         min_presence_ratio : Float64 = 0.5,
         max_fields : Int32 = 32,
         max_depth : Int32 = 2,
@@ -446,10 +446,10 @@ module Querious
 
       private class SubcolumnBuilderState
         getter spec : ShreddedFieldSpec
-        getter i64_builder : Columnar::PrimitiveArrayBuilder(Int64)?
-        getter f64_builder : Columnar::PrimitiveArrayBuilder(Float64)?
-        getter str_builder : Columnar::Utf8ViewArrayBuilder?
-        getter bool_builder : Columnar::BooleanArrayBuilder?
+        getter i64_builder : Arrow::PrimitiveArrayBuilder(Int64)?
+        getter f64_builder : Arrow::PrimitiveArrayBuilder(Float64)?
+        getter str_builder : Arrow::Utf8ViewArrayBuilder?
+        getter bool_builder : Arrow::BooleanArrayBuilder?
 
         property null_count : Int32 = 0
         property non_null_count : Int32 = 0
@@ -463,16 +463,16 @@ module Querious
         property min_bool : Bool? = nil
         property max_bool : Bool? = nil
 
-        def initialize(@spec : ShreddedFieldSpec, capacity : Int32, pool : Columnar::MemoryPool)
+        def initialize(@spec : ShreddedFieldSpec, capacity : Int32, pool : Arrow::MemoryPool)
           case @spec.data_type.kind
-          when Columnar::TypeKind::Int64
-            @i64_builder = Columnar::PrimitiveArrayBuilder(Int64).new(capacity, pool: pool)
-          when Columnar::TypeKind::Float64
-            @f64_builder = Columnar::PrimitiveArrayBuilder(Float64).new(capacity, pool: pool)
-          when Columnar::TypeKind::Utf8View
-            @str_builder = Columnar::Utf8ViewArrayBuilder.new(capacity, pool: pool)
-          when Columnar::TypeKind::Boolean
-            @bool_builder = Columnar::BooleanArrayBuilder.new(capacity, pool: pool)
+          when Arrow::TypeKind::Int64
+            @i64_builder = Arrow::PrimitiveArrayBuilder(Int64).new(capacity, pool: pool)
+          when Arrow::TypeKind::Float64
+            @f64_builder = Arrow::PrimitiveArrayBuilder(Float64).new(capacity, pool: pool)
+          when Arrow::TypeKind::Utf8View
+            @str_builder = Arrow::Utf8ViewArrayBuilder.new(capacity, pool: pool)
+          when Arrow::TypeKind::Boolean
+            @bool_builder = Arrow::BooleanArrayBuilder.new(capacity, pool: pool)
           else
             raise ArgumentError.new("Unsupported shredded type: #{@spec.data_type}")
           end
@@ -492,7 +492,7 @@ module Querious
         def try_append(ref : VariantRef) : Bool
           return false if ref.null?
           case @spec.data_type.kind
-          when Columnar::TypeKind::Int64
+          when Arrow::TypeKind::Int64
             if v = ref.as_i64
               @i64_builder.not_nil!.append(v)
               @non_null_count += 1
@@ -502,7 +502,7 @@ module Querious
             else
               false
             end
-          when Columnar::TypeKind::Float64
+          when Arrow::TypeKind::Float64
             if v = ref.as_f64
               return false if v.nan?
               @f64_builder.not_nil!.append(v)
@@ -513,7 +513,7 @@ module Querious
             else
               false
             end
-          when Columnar::TypeKind::Utf8View
+          when Arrow::TypeKind::Utf8View
             if b = ref.as_str_bytes
               @str_builder.not_nil!.append_bytes(b)
               @non_null_count += 1
@@ -529,7 +529,7 @@ module Querious
             else
               false
             end
-          when Columnar::TypeKind::Boolean
+          when Arrow::TypeKind::Boolean
             b = ref.as_bool
             if !b.nil?
               @bool_builder.not_nil!.append(b)
@@ -545,8 +545,8 @@ module Querious
           end
         end
 
-        def finish : {Columnar::ColumnArray, SubcolumnStats}
-          arr : Columnar::ColumnArray = if b = @i64_builder
+        def finish : {Arrow::ColumnArray, SubcolumnStats}
+          arr : Arrow::ColumnArray = if b = @i64_builder
             b.finish
           elsif b = @f64_builder
             b.finish
@@ -584,12 +584,12 @@ module Querious
       private def shred_rows(
         row_count : Int32,
         specs : Array(ShreddedFieldSpec),
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         & : Int32 -> Bytes?
       ) : ShreddedVariantColumn
         builders = Array(SubcolumnBuilderState).new(specs.size)
-        residual_builder : Columnar::BinaryViewArrayBuilder? = nil
-        finished_cols = {} of String => Columnar::ColumnArray
+        residual_builder : Arrow::BinaryViewArrayBuilder? = nil
+        finished_cols = {} of String => Arrow::ColumnArray
         finished_stats = {} of String => SubcolumnStats
         row_nulls = Set(Int32).new
 
@@ -599,7 +599,7 @@ module Querious
 
         begin
           specs.each { |s| builders << SubcolumnBuilderState.new(s, Math.max(16, row_count), pool) }
-          residual_builder = Columnar::BinaryViewArrayBuilder.new(Math.max(16, row_count), pool: pool)
+          residual_builder = Arrow::BinaryViewArrayBuilder.new(Math.max(16, row_count), pool: pool)
 
           row_count.times do |r|
             blob = yield r

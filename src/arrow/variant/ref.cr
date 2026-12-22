@@ -3,7 +3,7 @@ require "json"
 require "./metadata"
 require "./encoder"
 
-module Querious
+module Arrow
   module Variant
     # Zero-copy stack-allocated cursor over a Parquet / Iceberg v3 Binary Variant
     # `{metadata : Bytes, value : Bytes}` pair.

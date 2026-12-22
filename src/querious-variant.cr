@@ -1,7 +1,0 @@
-require "querious-columnar"
-require "querious-engine"
-require "./querious/variant/metadata"
-require "./querious/variant/encoder"
-require "./querious/variant/ref"
-require "./querious/variant/shredder"
-require "./querious/variant/functions"

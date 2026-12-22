@@ -1,11 +1,13 @@
 require "spec"
-require "../src/querious-variant"
+require "../src/arrow-variant"
 
-def with_checked_pool(& : Querious::Columnar::MemoryPool ->)
-  pool = Querious::Columnar::MemoryPool.new(max_cache_bytes: 0_i64)
+def with_checked_pool(limit_bytes : Int64? = nil, &block : Arrow::MemoryPool ->)
+  pool = Arrow::MemoryPool.new(limit_bytes: limit_bytes)
   begin
     yield pool
-  ensure
     pool.used_bytes.should eq(0_i64)
+    pool.live_allocations.should eq(0_i64)
+  ensure
+    pool.trim_cache
   end
 end

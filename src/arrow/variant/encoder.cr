@@ -1,7 +1,7 @@
 require "json"
 require "./metadata"
 
-module Querious
+module Arrow
   module Variant
     # 2-bit basic type stored in bits 0..1 of every Variant value header byte.
     enum BasicType : UInt8

@@ -1,21 +1,18 @@
-name: querious-variant
+name: arrow-variant
 version: 0.1.0
 
 authors:
   - Stephen Belanger
 
 description: |
-  Pure-Crystal Parquet / Apache Iceberg v3 Binary Variant encoding, zero-copy
-  VariantRef cursor, columnar subcolumn shredding with zone-map pruning, and
-  vectorized SQL Variant UDFs for Querious.
+  Pure-Crystal Parquet / Apache Iceberg v3 Binary Variant encoder, zero-copy
+  VariantRef cursor, fast JSON serializer, and columnar subcolumn shredder
+  with zone-map pruning (`Arrow::Variant`).
+
+dependencies:
+  arrow-array:
+    github: arrow-cr/arrow-array
+    branch: main
 
 crystal: '>= 1.22.0'
 license: MIT
-
-dependencies:
-  querious-columnar:
-    github: querious-cr/columnar
-    branch: main
-  querious-engine:
-    github: querious-cr/engine
-    branch: main

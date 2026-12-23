@@ -255,6 +255,31 @@ module Arrow
           target_fid = @metadata.find_field_id(target)
           return nil unless target_fid
 
+          if fid_width == 1 && off_width == 1
+            vptr = @value.to_unsafe
+            lo = 0
+            hi = num_elements - 1
+            while lo <= hi
+              mid = lo + ((hi - lo) >> 1)
+              fid = vptr[fids_start + mid].to_i32
+              if fid == target_fid
+                s_off = vptr[offs_start + mid].to_i32
+                total_off = vptr[offs_start + num_elements].to_i32
+                c_start = vals_start + s_off
+                obj_val_end = vals_start + total_off
+                if s_off >= total_off || obj_val_end > @end_offset
+                  raise VariantError.new("Corrupt Variant child offset #{s_off} (value region size #{total_off})")
+                end
+                return VariantRef.new(@metadata, @value, c_start, obj_val_end)
+              elsif fid < target_fid
+                lo = mid + 1
+              else
+                hi = mid - 1
+              end
+            end
+            return nil
+          end
+
           lo = 0
           hi = num_elements - 1
           while lo <= hi
@@ -298,62 +323,87 @@ module Arrow
       end
 
       # Navigates a JSONPath-like expression such as `"$.a.b[0].c"`, `"a.b[0].c"`,
-      # `"$['dotted.key'][2]"`, or `"$"` with zero intermediate object decoding.
+      # `"$['dotted.key'][2]"`, or `"$"` with zero heap allocations and zero
+      # intermediate object decoding.
       def get_path(path : String) : VariantRef?
-        p = path.strip
-        return self if p.empty? || p == "$"
-
+        ptr = path.to_unsafe
         pos = 0
-        if p.starts_with?('$')
-          pos = 1
-          pos += 1 if pos < p.size && p[pos] == '.'
+        end_pos = path.bytesize
+
+        while pos < end_pos && (ptr[pos] == ' '.ord.to_u8 || ptr[pos] == '\t'.ord.to_u8 || ptr[pos] == '\n'.ord.to_u8 || ptr[pos] == '\r'.ord.to_u8)
+          pos &+= 1
+        end
+        while end_pos > pos && (ptr[end_pos - 1] == ' '.ord.to_u8 || ptr[end_pos - 1] == '\t'.ord.to_u8 || ptr[end_pos - 1] == '\n'.ord.to_u8 || ptr[end_pos - 1] == '\r'.ord.to_u8)
+          end_pos &-= 1
+        end
+
+        return self if pos == end_pos
+        if ptr[pos] == '$'.ord.to_u8
+          pos &+= 1
+          return self if pos == end_pos
+          pos &+= 1 if ptr[pos] == '.'.ord.to_u8
         end
 
         cur : VariantRef = self
-        while pos < p.size
-          ch = p[pos]
-          if ch == '.'
-            pos += 1
+        while pos < end_pos
+          ch = ptr[pos]
+          if ch == '.'.ord.to_u8
+            pos &+= 1
             next
-          elsif ch == '['
-            pos += 1
-            return nil if pos >= p.size
-            if p[pos] == '\'' || p[pos] == '"'
-              quote = p[pos]
-              pos += 1
+          elsif ch == '['.ord.to_u8
+            pos &+= 1
+            return nil if pos >= end_pos
+            if ptr[pos] == '\''.ord.to_u8 || ptr[pos] == '"'.ord.to_u8
+              quote = ptr[pos]
+              pos &+= 1
               key_start = pos
-              while pos < p.size && p[pos] != quote
-                pos += 1
+              while pos < end_pos && ptr[pos] != quote
+                pos &+= 1
               end
-              return nil if pos >= p.size
-              key = p[key_start...pos]
-              pos += 1 # skip closing quote
-              return nil unless pos < p.size && p[pos] == ']'
-              pos += 1
-              nxt = cur.get(key)
+              return nil if pos >= end_pos
+              key_bytes = Bytes.new(ptr + key_start, pos - key_start)
+              pos &+= 1 # skip closing quote
+              return nil unless pos < end_pos && ptr[pos] == ']'.ord.to_u8
+              pos &+= 1
+              nxt = cur.get(key_bytes)
               return nil unless nxt
               cur = nxt
             else
-              idx_start = pos
-              while pos < p.size && p[pos] != ']'
-                pos += 1
+              while pos < end_pos && (ptr[pos] == ' '.ord.to_u8 || ptr[pos] == '\t'.ord.to_u8)
+                pos &+= 1
               end
-              return nil if pos >= p.size
-              idx_str = p[idx_start...pos].strip
-              idx = idx_str.to_i32?
-              return nil unless idx
-              pos += 1
-              nxt = cur.get_index(idx)
+              return nil if pos >= end_pos
+              neg = false
+              if ptr[pos] == '-'.ord.to_u8
+                neg = true
+                pos &+= 1
+              end
+              idx_start = pos
+              val = 0_i64
+              while pos < end_pos
+                b = ptr[pos]
+                break unless b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8
+                val = val * 10_i64 + (b - '0'.ord.to_u8).to_i64
+                return nil if val > Int32::MAX.to_i64 + 1_i64
+                pos &+= 1
+              end
+              return nil if pos == idx_start
+              while pos < end_pos && (ptr[pos] == ' '.ord.to_u8 || ptr[pos] == '\t'.ord.to_u8)
+                pos &+= 1
+              end
+              return nil unless pos < end_pos && ptr[pos] == ']'.ord.to_u8
+              pos &+= 1
+              return nil if neg
+              nxt = cur.get_index(val.to_i32)
               return nil unless nxt
               cur = nxt
             end
           else
             seg_start = pos
-            while pos < p.size && p[pos] != '.' && p[pos] != '['
-              pos += 1
+            while pos < end_pos && ptr[pos] != '.'.ord.to_u8 && ptr[pos] != '['.ord.to_u8
+              pos &+= 1
             end
-            key = p[seg_start...pos]
-            nxt = cur.get(key)
+            nxt = cur.get(Bytes.new(ptr + seg_start, pos - seg_start))
             return nil unless nxt
             cur = nxt
           end

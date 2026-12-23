@@ -281,10 +281,51 @@ module Arrow
       end
 
       def find_field_id(target : Bytes) : Int32?
-        return nil if @dictionary_size == 0
+        dict_size = @dictionary_size
+        return nil if dict_size == 0
+        tptr = target.to_unsafe
+        tlen = target.size
         if @sorted_strings
+          if @offset_size == 1
+            p = @bytes.to_unsafe
+            offs_start = @offsets_start
+            data_base = p + @data_start
+            t0 = tlen > 0 ? tptr[0] : 0_u8
+            lo = 0
+            hi = dict_size - 1
+            while lo <= hi
+              mid = lo + ((hi - lo) >> 1)
+              ks = p[offs_start + mid].to_i32
+              ke = p[offs_start + mid + 1].to_i32
+              klen = ke - ks
+              kp = data_base + ks
+              min_len = klen < tlen ? klen : tlen
+              cmp = if min_len > 0
+                      k0 = kp[0]
+                      if k0 != t0
+                        k0 < t0 ? -1 : 1
+                      elsif min_len > 1
+                        c = LibC.memcmp((kp + 1).as(Void*), (tptr + 1).as(Void*), (min_len - 1).to_u64)
+                        c == 0 ? (klen <=> tlen) : (c < 0 ? -1 : 1)
+                      else
+                        klen <=> tlen
+                      end
+                    else
+                      klen <=> tlen
+                    end
+              if cmp == 0
+                return mid
+              elsif cmp < 0
+                lo = mid + 1
+              else
+                hi = mid - 1
+              end
+            end
+            return nil
+          end
+
           lo = 0
-          hi = @dictionary_size - 1
+          hi = dict_size - 1
           while lo <= hi
             mid = lo + ((hi - lo) >> 1)
             cmp = BinaryUtil.compare_bytes(field_name_bytes(mid), target)
@@ -298,7 +339,7 @@ module Arrow
           end
           nil
         else
-          @dictionary_size.times do |i|
+          dict_size.times do |i|
             return i if BinaryUtil.compare_bytes(field_name_bytes(i), target) == 0
           end
           nil

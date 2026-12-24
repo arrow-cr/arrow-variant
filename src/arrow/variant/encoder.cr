@@ -209,6 +209,7 @@ module Arrow
     module VariantBlob
       extend self
 
+      # Packs `metadata` and `value` into a length-prefixed binary blob.
       def pack(metadata : Bytes, value : Bytes) : Bytes
         buf = Bytes.new(4 + metadata.size + value.size)
         IO::ByteFormat::LittleEndian.encode(metadata.size.to_u32, buf[0, 4])
@@ -217,6 +218,7 @@ module Arrow
         buf
       end
 
+      # Unpacks a framed `VariantBlob` into zero-copy `{metadata, value}` slices.
       def unpack(blob : Bytes) : {Bytes, Bytes}
         if blob.size < 4
           raise VariantError.new("Truncated VariantBlob: expected >= 4 bytes, got #{blob.size}")
@@ -234,6 +236,12 @@ module Arrow
     # Encodes JSON strings, `JSON::Any`, or typed `VariantValue` / Crystal primitives
     # into spec-compliant Parquet / Iceberg v3 Binary Variant `{metadata : Bytes, value : Bytes}`
     # pairs or self-contained framed `VariantBlob` bytes.
+    #
+    # ```
+    # meta, val = Arrow::Variant::VariantEncoder.encode_json(%({"score":98.5,"ok":true}))
+    # ref = Arrow::Variant::VariantRef.new(meta, val)
+    # puts ref.get("score").try(&.as_f64) # => 98.5
+    # ```
     module VariantEncoder
       extend self
 

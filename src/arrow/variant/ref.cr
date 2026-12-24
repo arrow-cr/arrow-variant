@@ -10,9 +10,15 @@ module Arrow
     #
     # - Object field lookup (`#get`) performs O(log N) binary search in sorted
     #   metadata + O(log K) binary search in the object's sorted field-ID table
-    #   with **zero parsing of sibling fields** and zero heap allocation!
-    # - Array indexing (`#get_index`) is **O(1)** via direct offset table jump!
-    # - Path navigation (`#get_path("$.a.b[0].c")`) chains zero-copy lookups!
+    #   with **zero parsing of sibling fields** and zero heap allocation.
+    # - Array indexing (`#get_index`) is **O(1)** via direct offset table jump.
+    # - Path navigation (`#get_path("$.a.b[0].c")`) chains zero-copy lookups.
+    #
+    # ```
+    # blob = Arrow::Variant::VariantEncoder.encode_json_blob(%({"items":[{"sku":"A1"}]}))
+    # ref = Arrow::Variant::VariantRef.from_blob(blob)
+    # puts ref.get_path("$.items[0].sku").try(&.as_str) # => "A1"
+    # ```
     struct VariantRef
       getter metadata : VariantMetadata
       getter value : Bytes

@@ -323,6 +323,21 @@ module Arrow
 
     # Shreds a batch of Binary `Variant` blobs into a `ShreddedVariantColumn`
     # using either an explicit schema or automatic hot-key schema inference.
+    #
+    # ```
+    # blobs = [
+    #   Arrow::Variant::VariantEncoder.encode_json_blob(%({"id":1,"name":"a"})),
+    #   Arrow::Variant::VariantEncoder.encode_json_blob(%({"id":2,"name":"b"})),
+    # ] of Bytes?
+    #
+    # shredded = Arrow::Variant::VariantShredder.shred(blobs)
+    # begin
+    #   puts shredded.can_prune_eq?("id", 99_i64) # => true
+    #   puts shredded.reconstruct_json(0)         # => {"id":1,"name":"a"}
+    # ensure
+    #   shredded.release
+    # end
+    # ```
     module VariantShredder
       extend self
 

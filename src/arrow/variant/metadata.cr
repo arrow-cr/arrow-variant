@@ -3,10 +3,20 @@ require "arrow-array"
 module Arrow
   # Pure-Crystal implementation of the Parquet / Apache Iceberg v3 Binary
   # `Variant` specification, zero-copy `VariantRef` navigation, columnar
-  # subcolumn shredding with zone-map pruning, with lossless reconstruction.
+  # subcolumn shredding with zone-map pruning, and lossless reconstruction.
+  #
+  # ```
+  # require "arrow-variant"
+  #
+  # blob = Arrow::Variant::VariantEncoder.encode_json_blob(%({"user":{"id":7,"name":"ada"}}))
+  # ref = Arrow::Variant::VariantRef.from_blob(blob)
+  # puts ref.get_path("$.user.id").try(&.as_i64) # => 7
+  # puts ref.to_json
+  # ```
   module Variant
     VERSION = 1_u8
 
+    # Raised when encoding, decoding, or validating malformed Binary Variant buffers.
     class VariantError < Arrow::Error
     end
 

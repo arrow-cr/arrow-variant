@@ -20,7 +20,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   arrow-variant:
     github: arrow-cr/arrow-variant
-    branch: main
+    version: ~> 1.0.0
 ```
 
 Then run `shards install`.

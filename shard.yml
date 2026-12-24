@@ -11,7 +11,7 @@ description: |
 dependencies:
   arrow-array:
     github: arrow-cr/arrow-array
-    branch: main
+    version: ~> 1.0.0
 
 homepage: https://github.com/arrow-cr/arrow-variant
 repository: https://github.com/arrow-cr/arrow-variant

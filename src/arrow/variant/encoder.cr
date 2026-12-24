@@ -33,6 +33,13 @@ module Arrow
     end
 
     # High-level logical type returned by `VariantRef#type`.
+    #
+    # ```
+    # meta, val = Arrow::Variant::VariantEncoder.encode(42_i64)
+    # ref = Arrow::Variant::VariantRef.new(meta, val)
+    # puts ref.type           # => Arrow::Variant::VariantType::Int8
+    # puts ref.type.type_name # => "int"
+    # ```
     enum VariantType : UInt8
       Null
       Boolean
@@ -51,6 +58,9 @@ module Arrow
       Object
       Array
 
+      # Returns a simplified type category name (such as `"null"`, `"boolean"`,
+      # `"int"`, `"float"`, `"decimal"`, `"date"`, `"timestamp"`, `"binary"`,
+      # `"string"`, `"object"`, or `"array"`).
       def type_name : ::String
         case self
         when Null                      then "null"
@@ -70,18 +80,33 @@ module Arrow
     end
 
     # Exact fixed-point decimal value for Variant Decimal4/Decimal8/Decimal16.
+    #
+    # Represents the exact value `unscaled * 10^(-scale)` with `0 <= scale <= 38`.
+    #
+    # ```
+    # dec = Arrow::Variant::VariantDecimal.new(12345_i128, 2_u8)
+    # puts dec.to_s   # => "123.45"
+    # puts dec.to_f64 # => 123.45
+    # ```
     struct VariantDecimal
+      # Signed unscaled integer significand.
       getter unscaled : Int128
+      # Number of base-10 fractional digits (`0..38`).
       getter scale : UInt8
 
+      # Creates a `VariantDecimal` with the given `unscaled` integer and decimal `scale`.
+      #
+      # Raises `ArgumentError` if `scale > 38`.
       def initialize(@unscaled : Int128, @scale : UInt8)
         raise ArgumentError.new("Decimal scale must be <= 38, got #{@scale}") if @scale > 38_u8
       end
 
+      # Converts this fixed-point decimal to an approximate `Float64`.
       def to_f64 : Float64
         @unscaled.to_f64 / (10.0 ** @scale.to_i32)
       end
 
+      # Formats this decimal in exact base-10 notation to `io`.
       def to_s(io : IO) : Nil
         if @scale == 0_u8
           io << @unscaled
@@ -102,37 +127,56 @@ module Arrow
       end
     end
 
-    # Calendar date stored as signed Int32 days since 1970-01-01.
+    # Calendar date stored as signed `Int32` days since `1970-01-01`.
+    #
+    # ```
+    # date = Arrow::Variant::VariantDate.new(19_723)
+    # puts date.to_s # => "2024-01-01"
+    # ```
     struct VariantDate
+      # Signed number of days since the Unix epoch (`1970-01-01`).
       getter days_since_epoch : Int32
 
+      # Creates a `VariantDate` from signed `days_since_epoch`.
       def initialize(@days_since_epoch : Int32)
       end
 
+      # Converts a `Time` value into a `VariantDate` by truncating to whole UTC days.
       def self.from_time(t : Time) : VariantDate
         new((t.to_unix // 86_400_i64).to_i32)
       end
 
+      # Converts this calendar date to a UTC `Time` at `00:00:00`.
       def to_time : Time
         Time.unix(@days_since_epoch.to_i64 * 86_400_i64)
       end
 
+      # Formats this date as ISO-8601 `YYYY-MM-DD` to `io`.
       def to_s(io : IO) : Nil
         to_time.to_s(io, "%Y-%m-%d")
       end
     end
 
-    # UTC timestamp stored as signed Int64 microseconds since Unix epoch.
+    # UTC timestamp stored as signed `Int64` microseconds since the Unix epoch.
+    #
+    # ```
+    # ts = Arrow::Variant::VariantTimestamp.from_time(Time.utc(2025, 6, 15, 12, 30, 45))
+    # puts ts.to_time.to_unix
+    # ```
     struct VariantTimestamp
+      # Signed microseconds since `1970-01-01T00:00:00Z`.
       getter micros : Int64
 
+      # Creates a `VariantTimestamp` from signed microseconds since the Unix epoch.
       def initialize(@micros : Int64)
       end
 
+      # Creates a `VariantTimestamp` from a `Time` (truncating sub-microsecond precision).
       def self.from_time(t : Time) : VariantTimestamp
         new(t.to_unix * 1_000_000_i64 + (t.nanosecond // 1_000))
       end
 
+      # Converts this timestamp into a UTC `Time` with microsecond precision.
       def to_time : Time
         secs = @micros.tdiv(1_000_000_i64)
         rem_us = @micros - secs * 1_000_000_i64
@@ -143,43 +187,68 @@ module Arrow
         Time.unix(secs) + rem_us.microseconds
       end
 
+      # Formats this timestamp as RFC 3339 with 6 fractional digits to `io`.
       def to_s(io : IO) : Nil
         to_time.to_rfc3339(io, fraction_digits: 6)
       end
     end
 
-    # Timezone-naive timestamp stored as signed Int64 microseconds since 1970-01-01 00:00:00.
+    # Timezone-naive timestamp stored as signed `Int64` microseconds since `1970-01-01 00:00:00`.
+    #
+    # ```
+    # ntz = Arrow::Variant::VariantTimestampNTZ.from_time(Time.utc(2025, 6, 15, 12, 30, 45))
+    # puts ntz.to_s # => "2025-06-15T12:30:45.000000"
+    # ```
     struct VariantTimestampNTZ
+      # Signed microseconds since `1970-01-01 00:00:00` (without timezone offset).
       getter micros : Int64
 
+      # Creates a `VariantTimestampNTZ` from signed microseconds.
       def initialize(@micros : Int64)
       end
 
+      # Creates a `VariantTimestampNTZ` from a `Time` (truncating sub-microsecond precision).
       def self.from_time(t : Time) : VariantTimestampNTZ
         new(t.to_unix * 1_000_000_i64 + (t.nanosecond // 1_000))
       end
 
+      # Converts this naive timestamp to a `Time` value with microsecond precision.
       def to_time : Time
         VariantTimestamp.new(@micros).to_time
       end
 
+      # Formats this naive timestamp as `YYYY-MM-DDTHH:MM:SS.ffffff` to `io`.
       def to_s(io : IO) : Nil
         to_time.to_s(io, "%Y-%m-%dT%H:%M:%S.%6N")
       end
     end
 
     # Recursive Crystal value representation for building rich typed Variant payloads.
+    #
+    # ```
+    # val = Arrow::Variant::VariantValue.new({
+    #   "id"    => Arrow::Variant::VariantValue.new(42_i64),
+    #   "price" => Arrow::Variant::VariantValue.new(Arrow::Variant::VariantDecimal.new(1999_i128, 2_u8)),
+    # })
+    # blob = Arrow::Variant::VariantEncoder.encode_blob(val)
+    # puts Arrow::Variant::VariantRef.from_blob(blob).to_json # => {"id":42,"price":19.99}
+    # ```
     struct VariantValue
+      # Union of all Crystal primitive, temporal, decimal, binary, array, and
+      # object types representable by a `VariantValue`.
       alias Raw = Nil | Bool | Int8 | Int16 | Int32 | Int64 | Float32 | Float64 |
                   String | Bytes | Time | VariantDate | VariantTimestamp |
                   VariantTimestampNTZ | VariantDecimal |
                   Array(VariantValue) | Hash(String, VariantValue)
 
+      # Underlying Crystal value wrapped by this `VariantValue`.
       getter raw : Raw
 
+      # Wraps a raw Crystal value in a `VariantValue`.
       def initialize(@raw : Raw)
       end
 
+      # Recursively converts a `JSON::Any` tree into a `VariantValue`.
       def self.from_json_any(any : JSON::Any) : VariantValue
         case r = any.raw
         when Nil     then new(nil)
@@ -198,6 +267,7 @@ module Arrow
         end
       end
 
+      # Parses a JSON string into a `VariantValue` tree.
       def self.from_json(json_str : String) : VariantValue
         from_json_any(JSON.parse(json_str))
       end
@@ -206,6 +276,13 @@ module Arrow
     # Self-contained framed binary container `[u32_le metadata_len][metadata][value]`
     # for storing a Variant in a single Arrow `BinaryViewArray` column or passing
     # through SQL UDFs with O(1) zero-copy split into `{metadata, value}`.
+    #
+    # ```
+    # meta, val = Arrow::Variant::VariantEncoder.encode_json(%({"ok":true}))
+    # blob = Arrow::Variant::VariantBlob.pack(meta, val)
+    # unpacked_meta, unpacked_val = Arrow::Variant::VariantBlob.unpack(blob)
+    # puts Arrow::Variant::VariantRef.new(unpacked_meta, unpacked_val).get("ok").try(&.as_bool) # => true
+    # ```
     module VariantBlob
       extend self
 
@@ -245,6 +322,8 @@ module Arrow
     module VariantEncoder
       extend self
 
+      # Maximum UTF-8 byte length (`63`) encoded inline as `BasicType::ShortString`.
+      # Longer strings are encoded as `PrimitiveType::String` with a 4-byte length prefix.
       SHORT_STRING_MAX_BYTES = 63
 
       # Encodes a JSON string directly from UTF-8 bytes into `{metadata, value}`
@@ -309,12 +388,24 @@ module Arrow
         VariantBlob.pack(meta, val)
       end
 
+      # Convenience overload accepting raw Crystal primitives directly and returning
+      # a self-contained framed `VariantBlob`.
       def encode_blob(raw : VariantValue::Raw) : Bytes
         encode_blob(VariantValue.new(raw))
       end
 
       # Encodes a `VariantValue` using a pre-built shared `VariantMetadata` dictionary
       # (useful for columnar batch encoding where all rows share one metadata buffer).
+      #
+      # ```
+      # meta = Arrow::Variant::VariantMetadata.build(["id", "name"])
+      # row = Arrow::Variant::VariantValue.new({
+      #   "id"   => Arrow::Variant::VariantValue.new(1_i64),
+      #   "name" => Arrow::Variant::VariantValue.new("ada"),
+      # })
+      # val_bytes = Arrow::Variant::VariantEncoder.encode_with_metadata(row, meta)
+      # puts Arrow::Variant::VariantRef.new(meta, val_bytes).get("name").try(&.as_str) # => "ada"
+      # ```
       def encode_with_metadata(value : VariantValue, metadata : VariantMetadata) : Bytes
         io = IO::Memory.new
         encode_variant_value_with_meta(value, metadata, io)
@@ -625,6 +716,12 @@ module Arrow
     # Uses stack-resident fixed arenas for typical documents (<= 64 nodes/fields),
     # spilling seamlessly to heap arrays for wide objects or large arrays, and
     # emits exact-sized `{metadata, value}` buffers in a single pass.
+    #
+    # ```
+    # meta, val = Arrow::Variant::FastJsonEncoder.encode(%({"id":7,"ok":true}).to_slice)
+    # ref = Arrow::Variant::VariantRef.new(meta, val)
+    # puts ref.get("id").try(&.as_i64) # => 7
+    # ```
     struct FastJsonEncoder
       private MAX_DEPTH       =         128
       private INLINE_CAP      =          64
@@ -686,6 +783,10 @@ module Arrow
         end
       end
 
+      # Encodes raw UTF-8 JSON bytes into Binary Variant v1 `{metadata, value}` buffers.
+      #
+      # Raises `JSON::ParseException` on malformed JSON input or `VariantError`
+      # if nesting depth exceeds the internal limit.
       def self.encode(json_bytes : Bytes) : {Bytes, Bytes}
         nodes_buf = uninitialized StaticArray(JNode, 64)
         fields_buf = uninitialized StaticArray(JField, 64)
@@ -713,6 +814,7 @@ module Arrow
 
       @unescaped : Array(UInt8)? = nil
 
+      # :nodoc:
       def initialize(
         json_bytes : Bytes,
         @nodes_inline_ptr : Pointer(JNode),
@@ -723,6 +825,7 @@ module Arrow
         @len = json_bytes.size
       end
 
+      # :nodoc:
       def run : {Bytes, Bytes}
         skip_ws
         if @pos >= @len

@@ -1,5 +1,6 @@
 require "arrow-array"
 
+# Apache Arrow for Crystal namespace.
 module Arrow
   # Pure-Crystal implementation of the Parquet / Apache Iceberg v3 Binary
   # `Variant` specification, zero-copy `VariantRef` navigation, columnar
@@ -14,12 +15,22 @@ module Arrow
   # puts ref.to_json
   # ```
   module Variant
+    # Binary Variant specification version supported by this implementation (`1`).
     VERSION = 1_u8
 
     # Raised when encoding, decoding, or validating malformed Binary Variant buffers.
+    #
+    # ```
+    # begin
+    #   Arrow::Variant::VariantMetadata.new(Bytes.empty)
+    # rescue ex : Arrow::Variant::VariantError
+    #   puts ex.message
+    # end
+    # ```
     class VariantError < Arrow::Error
     end
 
+    # :nodoc:
     # Low-level unsigned little-endian variable-width (1..4 byte) integer helpers
     # shared by `VariantMetadata`, `VariantEncoder`, and `VariantRef`.
     module BinaryUtil
@@ -130,18 +141,33 @@ module Arrow
     #
     # Operates zero-copy directly over the raw `Bytes` slice with O(log N)
     # zero-allocation binary search when `sorted_strings?` is true.
+    #
+    # ```
+    # meta = Arrow::Variant::VariantMetadata.build(["zeta", "alpha", "beta", "alpha"])
+    # puts meta.size                  # => 3
+    # puts meta.field_names           # => ["alpha", "beta", "zeta"]
+    # puts meta.find_field_id("beta") # => 1
+    # ```
     struct VariantMetadata
       # Canonical 3-byte empty v1 metadata (version=1, sorted_strings=1, offset_size=1, dict_size=0, offset[0]=0).
       EMPTY_BYTES = Bytes[0x11_u8, 0x00_u8, 0x00_u8]
 
+      # Raw Binary Variant v1 metadata bytes.
       getter bytes : Bytes
+      # Specification version extracted from header bits 0..3 (always `VERSION`).
       getter version : UInt8
+      # Whether dictionary entries are guaranteed unique and sorted in UTF-8 byte order.
       getter? sorted_strings : Bool
+      # Byte width (`1..4`) of little-endian unsigned offsets in `#bytes`.
       getter offset_size : Int32
+      # Number of field names stored in the dictionary.
       getter dictionary_size : Int32
+      # Byte offset in `#bytes` where the `(dictionary_size + 1)` offset table begins.
       getter offsets_start : Int32
+      # Byte offset in `#bytes` where the concatenated UTF-8 field name bytes begin.
       getter data_start : Int32
 
+      # Returns the canonical empty v1 `VariantMetadata` with zero dictionary entries.
       def self.empty : VariantMetadata
         new(EMPTY_BYTES)
       end
@@ -218,6 +244,9 @@ module Arrow
         new(io.to_slice)
       end
 
+      # Parses and validates a raw Binary Variant v1 metadata buffer zero-copy.
+      #
+      # Raises `VariantError` if the buffer is truncated or declares an unsupported version.
       def initialize(@bytes : Bytes)
         sz = @bytes.size
         raise VariantError.new("Empty VariantMetadata buffer") if sz < 3
@@ -256,10 +285,12 @@ module Arrow
         end
       end
 
+      # Returns `true` when the metadata dictionary contains no field names.
       def empty? : Bool
         @dictionary_size == 0
       end
 
+      # Returns the number of field names in the dictionary (same as `#dictionary_size`).
       def size : Int32
         @dictionary_size
       end
@@ -290,6 +321,9 @@ module Arrow
         find_field_id(name.to_slice)
       end
 
+      # Looks up UTF-8 `target` bytes in the metadata dictionary with zero heap allocation.
+      #
+      # Uses O(log N) binary search when `sorted_strings?` is true, or linear scan otherwise.
       def find_field_id(target : Bytes) : Int32?
         dict_size = @dictionary_size
         return nil if dict_size == 0
@@ -356,6 +390,7 @@ module Arrow
         end
       end
 
+      # Returns an array of all field names in dictionary ID order (`0...size`).
       def field_names : Array(String)
         Array(String).new(@dictionary_size) { |i| field_name(i) }
       end

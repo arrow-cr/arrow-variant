@@ -20,20 +20,38 @@ module Arrow
     # puts ref.get_path("$.items[0].sku").try(&.as_str) # => "A1"
     # ```
     struct VariantRef
+      # Parsed v1 metadata dictionary shared by this value and its nested children.
       getter metadata : VariantMetadata
+      # Raw Binary Variant value buffer backing this cursor.
       getter value : Bytes
+      # Inclusive starting byte offset of this value within `#value`.
       getter offset : Int32
+      # Exclusive ending byte offset bounding this value within `#value`.
       getter end_offset : Int32
 
+      # Unpacks a framed `VariantBlob` and returns a zero-copy `VariantRef`
+      # positioned at the root value.
+      #
+      # ```
+      # blob = Arrow::Variant::VariantEncoder.encode_json_blob(%({"count":3}))
+      # ref = Arrow::Variant::VariantRef.from_blob(blob)
+      # puts ref.get("count").try(&.as_i64) # => 3
+      # ```
       def self.from_blob(blob : Bytes) : VariantRef
         meta_bytes, val_bytes = VariantBlob.unpack(blob)
         new(VariantMetadata.new(meta_bytes), val_bytes, 0, val_bytes.size)
       end
 
+      # Creates a `VariantRef` over the full `value` buffer by parsing `metadata_bytes`
+      # into a `VariantMetadata`.
       def initialize(metadata_bytes : Bytes, value : Bytes)
         initialize(VariantMetadata.new(metadata_bytes), value, 0, value.size)
       end
 
+      # Creates a zero-copy `VariantRef` over `value[@offset...@end_offset]` using
+      # an already-parsed `VariantMetadata`.
+      #
+      # Raises `VariantError` if the slice bounds are empty or out of range.
       def initialize(
         @metadata : VariantMetadata,
         @value : Bytes,
@@ -45,21 +63,28 @@ module Arrow
         end
       end
 
+      # Returns the raw 1-byte value header (`(value_header << 2) | basic_type`) at `#offset`.
       @[AlwaysInline]
       def header_byte : UInt8
         @value[@offset]
       end
 
+      # Returns the 2-bit `BasicType` category (`Primitive`, `ShortString`, `Object`, or `Array`).
       @[AlwaysInline]
       def basic_type : BasicType
         BasicType.from_value(header_byte & 0x03_u8)
       end
 
+      # Returns the 6-bit value header payload (primitive type ID, short-string
+      # byte length, or container layout flags).
       @[AlwaysInline]
       def value_header : UInt8
         header_byte >> 2
       end
 
+      # Decodes and returns the logical `VariantType` of this value.
+      #
+      # Raises `VariantError` if the header encodes an unknown primitive type ID.
       def type : VariantType
         case basic_type
         when BasicType::ShortString
@@ -93,15 +118,18 @@ module Arrow
         end
       end
 
+      # Returns the simplified category name of `#type` (see `VariantType#type_name`).
       def type_name : String
         type.type_name
       end
 
+      # Returns `true` if this value is a Variant `Null` primitive.
       @[AlwaysInline]
       def null? : Bool
         basic_type.primitive? && value_header == PrimitiveType::Null.value
       end
 
+      # Returns the `Bool` value if this is a Variant boolean, or `nil` otherwise.
       def as_bool : Bool?
         return nil unless basic_type.primitive?
         case value_header
@@ -111,6 +139,8 @@ module Arrow
         end
       end
 
+      # Returns the signed `Int64` value if this is an `Int8`, `Int16`, `Int32`,
+      # or `Int64` primitive, or `nil` otherwise.
       def as_i64 : Int64?
         return nil unless basic_type.primitive?
         case value_header
@@ -131,6 +161,8 @@ module Arrow
         end
       end
 
+      # Returns the `Float64` value if this is a float, double, integer, or decimal
+      # primitive (widening integers and decimals), or `nil` otherwise.
       def as_f64 : Float64?
         return nil unless basic_type.primitive?
         case value_header
@@ -167,12 +199,16 @@ module Arrow
         end
       end
 
+      # Returns an allocated `String` if this value is a Variant short or long string,
+      # or `nil` otherwise.
       def as_str : String?
         if b = as_str_bytes
           String.new(b)
         end
       end
 
+      # Returns a zero-copy `Bytes` slice if this value is a Variant `Binary` primitive,
+      # or `nil` otherwise.
       def as_bytes : Bytes?
         return nil unless basic_type.primitive? && value_header == PrimitiveType::Binary.value
         check_bounds(4)
@@ -181,16 +217,21 @@ module Arrow
         @value[@offset + 5, len]
       end
 
+      # Returns signed days since `1970-01-01` if this value is a Variant `Date`,
+      # or `nil` otherwise.
       def as_date_days : Int32?
         return nil unless basic_type.primitive? && value_header == PrimitiveType::Date.value
         check_bounds(4)
         IO::ByteFormat::LittleEndian.decode(Int32, @value[@offset + 1, 4])
       end
 
+      # Returns a `VariantDate` if this value is a Variant `Date`, or `nil` otherwise.
       def as_date : VariantDate?
         as_date_days.try { |d| VariantDate.new(d) }
       end
 
+      # Returns signed microseconds since Unix epoch if this value is a Variant
+      # `Timestamp` or `TimestampNTZ`, or `nil` otherwise.
       def as_timestamp_us : Int64?
         return nil unless basic_type.primitive?
         return nil unless value_header == PrimitiveType::Timestamp.value || value_header == PrimitiveType::TimestampNTZ.value
@@ -198,6 +239,8 @@ module Arrow
         IO::ByteFormat::LittleEndian.decode(Int64, @value[@offset + 1, 8])
       end
 
+      # Returns a UTC `Time` if this value is a `Timestamp`, `TimestampNTZ`, or `Date`,
+      # or `nil` otherwise.
       def as_time : Time?
         if us = as_timestamp_us
           VariantTimestamp.new(us).to_time
@@ -206,6 +249,8 @@ module Arrow
         end
       end
 
+      # Returns a `VariantDecimal` if this value is a `Decimal4`, `Decimal8`, or
+      # `Decimal16` primitive, or `nil` otherwise.
       def as_decimal : VariantDecimal?
         return nil unless basic_type.primitive?
         case value_header
@@ -251,6 +296,10 @@ module Arrow
         get(field_name.to_slice)
       end
 
+      # Zero-copy O(log N) object field lookup by UTF-8 `Bytes` key
+      # with zero heap allocation and zero parsing of sibling fields.
+      #
+      # Returns `nil` if this value is not an object or does not contain `target`.
       def get(target : Bytes) : VariantRef?
         return nil unless basic_type.object?
         num_elements, fid_width, off_width, fids_start, offs_start, vals_start = object_layout
@@ -331,6 +380,12 @@ module Arrow
       # Navigates a JSONPath-like expression such as `"$.a.b[0].c"`, `"a.b[0].c"`,
       # `"$['dotted.key'][2]"`, or `"$"` with zero heap allocations and zero
       # intermediate object decoding.
+      #
+      # ```
+      # blob = Arrow::Variant::VariantEncoder.encode_json_blob(%({"a":{"b":[{"c":"hi"}]}}))
+      # ref = Arrow::Variant::VariantRef.from_blob(blob)
+      # puts ref.get_path("$.a.b[0].c").try(&.as_str) # => "hi"
+      # ```
       def get_path(path : String) : VariantRef?
         ptr = path.to_unsafe
         pos = 0
@@ -538,6 +593,7 @@ module Arrow
         end
       end
 
+      # Serializes this `VariantRef` to canonical JSON directly into `io`.
       def to_json(io : IO) : Nil
         stack = uninitialized StaticArray(UInt8, 4096)
         writer = VariantJsonWriter.new(stack.to_unsafe, 4096, @metadata, @value)
@@ -549,6 +605,7 @@ module Arrow
         end
       end
 
+      # :nodoc:
       protected def write_json_direct(io : IO) : Nil
         to_json(io)
       end
@@ -1384,6 +1441,14 @@ module Arrow
         end
       end
 
+      # Streams this `VariantRef` into a `JSON::Builder`.
+      #
+      # ```
+      # blob = Arrow::Variant::VariantEncoder.encode_json_blob(%({"k":[1,true]}))
+      # ref = Arrow::Variant::VariantRef.from_blob(blob)
+      # json = JSON.build { |jb| ref.write_json(jb) }
+      # puts json # => {"k":[1,true]}
+      # ```
       def write_json(jb : JSON::Builder) : Nil
         case type
         when VariantType::Null

@@ -6,11 +6,27 @@ require "./ref"
 module Arrow
   module Variant
     # Specification for one shredded typed subcolumn extracted from a Variant column.
+    #
+    # Supported subcolumn Arrow types are `Int64`, `Float64`, `Utf8View`, and `Boolean`.
+    #
+    # ```
+    # spec = Arrow::Variant::ShreddedFieldSpec.new("$.user.id", Arrow::DataType.int64)
+    # puts spec.path     # => "user.id"
+    # puts spec.segments # => ["user", "id"]
+    # ```
     struct ShreddedFieldSpec
+      # Normalized dot-delimited field path (without leading `"$."`).
       getter path : String
+      # Individual nested object key segments derived from `#path`.
       getter segments : Array(String)
+      # Target Arrow column type (`Int64`, `Float64`, `Utf8View`, or `Boolean`).
       getter data_type : Arrow::DataType
 
+      # Creates a `ShreddedFieldSpec` for `path` with target Arrow `data_type`.
+      #
+      # Normalizes `path` via `.normalize_path` and raises `ArgumentError` if the
+      # path is empty or `data_type` is not one of `Int64`, `Float64`, `Utf8View`,
+      # or `Boolean`.
       def initialize(path : String, @data_type : Arrow::DataType)
         @path = ShreddedFieldSpec.normalize_path(path)
         raise ArgumentError.new("Shredded field path cannot be empty") if @path.empty?
@@ -20,6 +36,8 @@ module Arrow
         end
       end
 
+      # Normalizes a raw field path by trimming whitespace and stripping any
+      # leading `"$"` or `"$."` JSONPath prefix.
       def self.normalize_path(raw : String) : String
         p = raw.strip
         p = p[1..] if p.starts_with?('$')
@@ -30,21 +48,50 @@ module Arrow
 
     # Per-subcolumn min/max zone-map statistics enabling predicate pruning
     # (`can_prune_eq?` / `can_prune_range?`) before decoding any row data.
+    #
+    # ```
+    # stats = Arrow::Variant::SubcolumnStats.new(
+    #   path: "user.id",
+    #   data_type: Arrow::DataType.int64,
+    #   null_count: 0,
+    #   non_null_count: 4,
+    #   min_i64: 101_i64,
+    #   max_i64: 300_i64,
+    # )
+    # puts stats.can_prune_eq?(50_i64)                        # => true
+    # puts stats.can_prune_range?(min: 301_i64)               # => true
+    # puts stats.can_prune_range?(min: 200_i64, max: 250_i64) # => false
+    # ```
     struct SubcolumnStats
+      # Normalized dot-delimited path of this shredded subcolumn.
       getter path : String
+      # Arrow data type of the shredded subcolumn.
       getter data_type : Arrow::DataType
+      # Count of `NULL` entries in the typed subcolumn.
       getter null_count : Int32
+      # Count of non-`NULL` entries stored in the typed subcolumn.
       getter non_null_count : Int32
+      # Whether any row experienced a runtime type mismatch or non-object root
+      # retained in the residual column (disabling zone-map pruning for soundness).
       getter? has_residual_fallback : Bool
+      # Minimum observed `Int64` value (when `#data_type` is `Int64`).
       getter min_i64 : Int64?
+      # Maximum observed `Int64` value (when `#data_type` is `Int64`).
       getter max_i64 : Int64?
+      # Minimum observed `Float64` value (when `#data_type` is `Float64`).
       getter min_f64 : Float64?
+      # Maximum observed `Float64` value (when `#data_type` is `Float64`).
       getter max_f64 : Float64?
+      # Lexicographically minimum UTF-8 `String` value (when `#data_type` is `Utf8View`).
       getter min_str : String?
+      # Lexicographically maximum UTF-8 `String` value (when `#data_type` is `Utf8View`).
       getter max_str : String?
+      # Minimum observed `Bool` value (`false < true`, when `#data_type` is `Boolean`).
       getter min_bool : Bool?
+      # Maximum observed `Bool` value (`false < true`, when `#data_type` is `Boolean`).
       getter max_bool : Bool?
 
+      # Creates a `SubcolumnStats` record from computed null counts and typed min/max bounds.
       def initialize(
         @path : String,
         @data_type : Arrow::DataType,
@@ -188,16 +235,41 @@ module Arrow
     #   reconstruction is 100% lossless even for sparse fields or type mismatches
     #
     # Call `#release` when finished to return all off-GC buffers to `MemoryPool`.
+    #
+    # ```
+    # blobs = [
+    #   Arrow::Variant::VariantEncoder.encode_json_blob(%({"user":{"id":101},"extra":"a"})),
+    #   Arrow::Variant::VariantEncoder.encode_json_blob(%({"user":{"id":205}})),
+    # ] of Bytes?
+    #
+    # col = Arrow::Variant::VariantShredder.shred(blobs)
+    # begin
+    #   ids = col.get_path_column("$.user.id").as(Arrow::Int64Array)
+    #   puts ids.to_a                             # => [101, 205]
+    #   puts col.can_prune_eq?("user.id", 50_i64) # => true
+    #   puts col.reconstruct_json(0)              # => {"extra":"a","user":{"id":101}}
+    # ensure
+    #   col.release
+    # end
+    # ```
     class ShreddedVariantColumn
+      # Total number of rows in this column batch.
       getter length : Int32
+      # Ordered list of `ShreddedFieldSpec` entries extracted into typed subcolumns.
       getter specs : Array(ShreddedFieldSpec)
+      # Map from normalized field path to its typed off-GC `Arrow::ColumnArray`.
       getter subcolumns : Hash(String, Arrow::ColumnArray)
+      # Map from normalized field path to its `SubcolumnStats` zone-map metadata.
       getter stats : Hash(String, SubcolumnStats)
+      # Residual unshredded Binary Variant blobs (`NULL` for fully shredded rows).
       getter residual : Arrow::BinaryViewArray
 
       @row_nulls : Set(Int32)
       @released = false
 
+      # Creates a `ShreddedVariantColumn` from shredded typed subcolumns,
+      # zone-map statistics, a residual `BinaryViewArray`, and an optional set
+      # of SQL `NULL` row indices.
       def initialize(
         @length : Int32,
         @specs : Array(ShreddedFieldSpec),
@@ -214,20 +286,29 @@ module Arrow
         @subcolumns[ShreddedFieldSpec.normalize_path(path)]?
       end
 
+      # Returns the `SubcolumnStats` for `path` (accepting `"user.id"` or `"$.user.id"`),
+      # or `nil` if `path` was not shredded.
       def stats_for(path : String) : SubcolumnStats?
         @stats[ShreddedFieldSpec.normalize_path(path)]?
       end
 
+      # Returns the normalized field paths of all shredded subcolumns in spec order.
       def shredded_paths : Array(String)
         @specs.map(&.path)
       end
 
+      # Returns `true` if `path == value` is guaranteed to match zero rows based
+      # on zone-map statistics; returns `false` if `path` is unshredded or has
+      # residual fallback.
       def can_prune_eq?(path : String, value : Int64 | Float64 | String | Bool) : Bool
         st = stats_for(path)
         return false unless st
         st.can_prune_eq?(value)
       end
 
+      # Returns `true` if the range predicate on `path` is guaranteed to match
+      # zero rows based on zone-map statistics; returns `false` if `path` is
+      # unshredded or has residual fallback.
       def can_prune_range?(
         path : String,
         min : Int64 | Float64 | String | Nil = nil,
@@ -389,6 +470,15 @@ module Arrow
       end
 
       # Auto-infers hot shredded field specifications from a batch of Variant blobs.
+      #
+      # ```
+      # blobs = [
+      #   Arrow::Variant::VariantEncoder.encode_json_blob(%({"event":"click","user":{"id":1}})),
+      #   Arrow::Variant::VariantEncoder.encode_json_blob(%({"event":"view","user":{"id":2}})),
+      # ] of Bytes?
+      # specs = Arrow::Variant::VariantShredder.infer_schema(blobs)
+      # puts specs.map(&.path) # => ["event", "user.id"]
+      # ```
       def infer_schema(
         blobs : Enumerable(Bytes?),
         min_presence_ratio : Float64 = 0.5,

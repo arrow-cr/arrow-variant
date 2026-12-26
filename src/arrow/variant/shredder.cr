@@ -182,13 +182,13 @@ module Arrow
           when Int64
             return true if min_inclusive ? (hi < min) : (hi <= min)
           when Float64
-            return true if min_inclusive ? (hi.to_f64 < min) : (hi.to_f64 <= min)
+            return true if hi.to_f64 < min || (!min_inclusive && exact?(hi) && hi.to_f64 == min)
           end
           case max
           when Int64
             return true if max_inclusive ? (lo > max) : (lo >= max)
           when Float64
-            return true if max_inclusive ? (lo.to_f64 > max) : (lo.to_f64 >= max)
+            return true if lo.to_f64 > max || (!max_inclusive && exact?(lo) && lo.to_f64 == max)
           end
           false
         elsif @data_type.kind.float64?
@@ -199,13 +199,13 @@ module Arrow
           when Float64
             return true if min_inclusive ? (hi < min) : (hi <= min)
           when Int64
-            return true if min_inclusive ? (hi < min.to_f64) : (hi <= min.to_f64)
+            return true if hi < min.to_f64 || (!min_inclusive && exact?(min) && hi == min.to_f64)
           end
           case max
           when Float64
             return true if max_inclusive ? (lo > max) : (lo >= max)
           when Int64
-            return true if max_inclusive ? (lo > max.to_f64) : (lo >= max.to_f64)
+            return true if lo > max.to_f64 || (!max_inclusive && exact?(max) && lo == max.to_f64)
           end
           false
         elsif @data_type.kind.utf8_view?
@@ -224,6 +224,11 @@ module Arrow
         else
           false
         end
+      end
+
+      # Returns `true` if `value` survives conversion to `Float64` unchanged for sure.
+      private def exact?(value : Int64) : Bool
+        -9_007_199_254_740_992_i64 <= value <= 9_007_199_254_740_992_i64
       end
     end
 
@@ -348,6 +353,8 @@ module Arrow
           insert_nested(obj, spec.segments, val)
         end
         VariantValue.new(obj)
+      ensure
+        Arrow.keep_alive(self)
       end
 
       # Losslessly reconstructs row `row` as canonical JSON (or `nil` for SQL NULL rows).
@@ -383,6 +390,8 @@ module Arrow
         else
           raise VariantError.new("Unsupported shredded subcolumn array: #{col.class}")
         end
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def insert_nested(root : Hash(String, VariantValue), segments : Array(String), val : VariantValue) : Nil
@@ -502,6 +511,8 @@ module Arrow
         candidates = [] of {String, Arrow::DataType, Int32}
         trackers.each do |path, tr|
           next if tr.count < min_count
+          # A path such as "$id" would address another key once normalized.
+          next unless ShreddedFieldSpec.normalize_path(path) == path
           if dt = tr.inferred_type
             candidates << {path, dt, tr.count}
           end
@@ -608,7 +619,7 @@ module Arrow
               false
             end
           when Arrow::TypeKind::Float64
-            if v = ref.as_f64
+            if v = lossless_f64(ref)
               return false if v.nan?
               @f64_builder.not_nil!.append(v)
               @non_null_count += 1
@@ -648,6 +659,17 @@ module Arrow
           else
             false
           end
+        end
+
+        # Decimals and integers beyond 2**53 stay in the residual, because a
+        # Float64 column could not reproduce them.
+        private def lossless_f64(ref : VariantRef) : Float64?
+          if i = ref.as_i64
+            return nil unless -9_007_199_254_740_992_i64 <= i <= 9_007_199_254_740_992_i64
+          elsif ref.type.decimal?
+            return nil
+          end
+          ref.as_f64
         end
 
         def finish : {Arrow::ColumnArray, SubcolumnStats}
@@ -700,7 +722,10 @@ module Arrow
 
         # Build a prefix tree of shredded paths so we can filter residuals cleanly
         spec_by_path = {} of String => Int32
-        specs.each_with_index { |s, idx| spec_by_path[s.path] = idx }
+        specs.each_with_index do |s, idx|
+          raise ArgumentError.new("Duplicate shredded field path #{s.path.inspect}") if spec_by_path.has_key?(s.path)
+          spec_by_path[s.path] = idx
+        end
 
         begin
           specs.each { |s| builders << SubcolumnBuilderState.new(s, Math.max(16, row_count), pool) }
@@ -773,6 +798,7 @@ module Arrow
         trackers : Hash(String, KeyTypeTracker),
       ) : Nil
         ref.each_field do |k, v|
+          next unless path_segment?(k)
           path = prefix.empty? ? k : "#{prefix}.#{k}"
           if v.basic_type.object? && depth < max_depth
             scan_object_keys(v, path, depth + 1, max_depth, trackers)
@@ -781,6 +807,11 @@ module Arrow
             tr.record(v)
           end
         end
+      end
+
+      # Returns `true` if `key` can be a segment of a dotted `ShreddedFieldSpec#path`.
+      private def path_segment?(key : String) : Bool
+        !key.empty? && !key.includes?('.')
       end
 
       private def lookup_segments(ref : VariantRef, segments : Array(String)) : VariantRef?
@@ -800,6 +831,10 @@ module Arrow
       ) : Hash(String, VariantValue)
         out = {} of String => VariantValue
         ref.each_field do |k, v|
+          unless path_segment?(k)
+            out[k] = v.to_value
+            next
+          end
           path = prefix.empty? ? k : "#{prefix}.#{k}"
           next if shredded_ok.includes?(path)
           if v.basic_type.object? && has_shredded_descendant?(path, shredded_ok)

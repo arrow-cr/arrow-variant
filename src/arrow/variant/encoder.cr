@@ -1,4 +1,5 @@
 require "json"
+require "uuid"
 require "./metadata"
 
 module Arrow
@@ -30,6 +31,14 @@ module Arrow
       Float        = 14
       Binary       = 15
       String       = 16
+      # Time of day without a time zone, in microseconds.
+      Time = 17
+      # UTC timestamp in nanoseconds.
+      TimestampNanos = 18
+      # Timezone-naive timestamp in nanoseconds.
+      TimestampNTZNanos = 19
+      # 16-byte big-endian UUID.
+      UUID = 20
     end
 
     # High-level logical type returned by `VariantRef#type`.
@@ -57,10 +66,14 @@ module Arrow
       String
       Object
       Array
+      Time
+      TimestampNanos
+      TimestampNTZNanos
+      UUID
 
       # Returns a simplified type category name (such as `"null"`, `"boolean"`,
-      # `"int"`, `"float"`, `"decimal"`, `"date"`, `"timestamp"`, `"binary"`,
-      # `"string"`, `"object"`, or `"array"`).
+      # `"int"`, `"float"`, `"decimal"`, `"date"`, `"time"`, `"timestamp"`,
+      # `"binary"`, `"uuid"`, `"string"`, `"object"`, or `"array"`).
       def type_name : ::String
         case self
         when Null                      then "null"
@@ -74,6 +87,10 @@ module Arrow
         when String                    then "string"
         when Object                    then "object"
         when Array                     then "array"
+        when Time                      then "time"
+        when UUID                      then "uuid"
+        when TimestampNanos            then "timestamp"
+        when TimestampNTZNanos         then "timestamp"
         else                                "unknown"
         end
       end
@@ -113,7 +130,7 @@ module Arrow
           return
         end
         neg = @unscaled < 0
-        abs_str = @unscaled.abs.to_s
+        abs_str = (neg ? 0_u128 &- @unscaled.to_u128! : @unscaled.to_u128!).to_s
         io << '-' if neg
         sc = @scale.to_i32
         if abs_str.size <= sc
@@ -149,6 +166,8 @@ module Arrow
       # Converts this calendar date to a UTC `Time` at `00:00:00`.
       def to_time : Time
         Time.unix(@days_since_epoch.to_i64 * 86_400_i64)
+      rescue ArgumentError
+        raise VariantError.new("Variant date #{@days_since_epoch} is outside the years 1 to 9999")
       end
 
       # Formats this date as ISO-8601 `YYYY-MM-DD` to `io`.
@@ -185,6 +204,8 @@ module Arrow
           rem_us += 1_000_000_i64
         end
         Time.unix(secs) + rem_us.microseconds
+      rescue ArgumentError
+        raise VariantError.new("Variant timestamp #{@micros} is outside the years 1 to 9999")
       end
 
       # Formats this timestamp as RFC 3339 with 6 fractional digits to `io`.
@@ -223,6 +244,80 @@ module Arrow
       end
     end
 
+    # Time of day without a time zone, in microseconds since midnight.
+    #
+    # ```
+    # puts Arrow::Variant::VariantTime.new(45_296_789_012).to_s # => "12:34:56.789012"
+    # ```
+    struct VariantTime
+      # Microseconds since midnight.
+      getter micros : Int64
+
+      # Creates a `VariantTime` from microseconds since midnight.
+      #
+      # Raises `VariantError` unless `micros` lies within one day.
+      def initialize(@micros : Int64)
+        unless 0 <= @micros < 86_400_000_000_i64
+          raise VariantError.new("Variant time #{@micros} is outside one day")
+        end
+      end
+
+      # Formats this time as `HH:MM:SS.ffffff` to `io`.
+      def to_s(io : IO) : Nil
+        seconds, micros = @micros.divmod(1_000_000_i64)
+        io.printf("%02d:%02d:%02d.%06d", seconds // 3600, seconds // 60 % 60, seconds % 60, micros)
+      end
+    end
+
+    # UTC timestamp stored as signed `Int64` nanoseconds since the Unix epoch.
+    #
+    # ```
+    # puts Arrow::Variant::VariantTimestampNanos.new(1_i64).to_s # => "1970-01-01T00:00:00.000000001Z"
+    # ```
+    struct VariantTimestampNanos
+      # Signed nanoseconds since `1970-01-01T00:00:00Z`.
+      getter nanos : Int64
+
+      # Creates a `VariantTimestampNanos` from signed nanoseconds since the Unix epoch.
+      def initialize(@nanos : Int64)
+      end
+
+      # Converts this timestamp into a UTC `Time`.
+      def to_time : Time
+        seconds, nanos = @nanos.divmod(1_000_000_000_i64)
+        Time.unix(seconds) + nanos.nanoseconds
+      end
+
+      # Formats this timestamp as RFC 3339 with 9 fractional digits to `io`.
+      def to_s(io : IO) : Nil
+        to_time.to_rfc3339(io, fraction_digits: 9)
+      end
+    end
+
+    # Timezone-naive timestamp stored as signed `Int64` nanoseconds since `1970-01-01 00:00:00`.
+    #
+    # ```
+    # puts Arrow::Variant::VariantTimestampNTZNanos.new(1_i64).to_s # => "1970-01-01T00:00:00.000000001"
+    # ```
+    struct VariantTimestampNTZNanos
+      # Signed nanoseconds since `1970-01-01 00:00:00` (without timezone offset).
+      getter nanos : Int64
+
+      # Creates a `VariantTimestampNTZNanos` from signed nanoseconds.
+      def initialize(@nanos : Int64)
+      end
+
+      # Converts this naive timestamp to a `Time` value.
+      def to_time : Time
+        VariantTimestampNanos.new(@nanos).to_time
+      end
+
+      # Formats this naive timestamp as `YYYY-MM-DDTHH:MM:SS.fffffffff` to `io`.
+      def to_s(io : IO) : Nil
+        to_time.to_s(io, "%Y-%m-%dT%H:%M:%S.%9N")
+      end
+    end
+
     # Recursive Crystal value representation for building rich typed Variant payloads.
     #
     # ```
@@ -239,6 +334,7 @@ module Arrow
       alias Raw = Nil | Bool | Int8 | Int16 | Int32 | Int64 | Float32 | Float64 |
                   String | Bytes | Time | VariantDate | VariantTimestamp |
                   VariantTimestampNTZ | VariantDecimal |
+                  VariantTime | VariantTimestampNanos | VariantTimestampNTZNanos | ::UUID |
                   Array(VariantValue) | Hash(String, VariantValue)
 
       # Underlying Crystal value wrapped by this `VariantValue`.
@@ -246,6 +342,11 @@ module Arrow
 
       # Wraps a raw Crystal value in a `VariantValue`.
       def initialize(@raw : Raw)
+      end
+
+      # Wraps a `Float16` as the `Float32` of the same value, as Variant has no narrower type.
+      def initialize(value : Float16)
+        @raw = value.to_f32
       end
 
       # Recursively converts a `JSON::Any` tree into a `VariantValue`.
@@ -300,8 +401,8 @@ module Arrow
         if blob.size < 4
           raise VariantError.new("Truncated VariantBlob: expected >= 4 bytes, got #{blob.size}")
         end
-        meta_len = IO::ByteFormat::LittleEndian.decode(UInt32, blob[0, 4]).to_i32
-        if meta_len < 3 || 4 + meta_len > blob.size
+        meta_len = BinaryUtil.read_uint_le(blob, 0, 4).to_i32
+        if meta_len < 3 || meta_len > blob.size - 4
           raise VariantError.new("Corrupt VariantBlob metadata length: #{meta_len} (blob size #{blob.size})")
         end
         meta = blob[4, meta_len]
@@ -325,6 +426,10 @@ module Arrow
       # Maximum UTF-8 byte length (`63`) encoded inline as `BasicType::ShortString`.
       # Longer strings are encoded as `PrimitiveType::String` with a 4-byte length prefix.
       SHORT_STRING_MAX_BYTES = 63
+
+      private MAX_DECIMAL4  =                                        999_999_999_i128
+      private MAX_DECIMAL8  =                            999_999_999_999_999_999_i128
+      private MAX_DECIMAL16 = 99_999_999_999_999_999_999_999_999_999_999_999_999_i128
 
       # Encodes a JSON string directly from UTF-8 bytes into `{metadata, value}`
       # binary buffers without allocating a `JSON::Any` DOM.
@@ -526,6 +631,18 @@ module Arrow
           write_le(io, r.micros)
         when VariantDecimal
           write_decimal(io, r)
+        when VariantTime
+          write_primitive_header(io, PrimitiveType::Time)
+          write_le(io, r.micros)
+        when VariantTimestampNanos
+          write_primitive_header(io, PrimitiveType::TimestampNanos)
+          write_le(io, r.nanos)
+        when VariantTimestampNTZNanos
+          write_primitive_header(io, PrimitiveType::TimestampNTZNanos)
+          write_le(io, r.nanos)
+        when ::UUID
+          write_primitive_header(io, PrimitiveType::UUID)
+          io.write(r.bytes.to_slice)
         when Array(VariantValue)
           encoded = Array(Bytes).new(r.size)
           r.each do |el|
@@ -620,15 +737,19 @@ module Arrow
 
       private def write_decimal(io : IO, dec : VariantDecimal) : Nil
         u = dec.unscaled
-        if dec.scale <= 9_u8 && u >= Int32::MIN && u <= Int32::MAX
+        # The width is bounded by decimal precision (9, 18, or 38 digits), not by the integer range.
+        if dec.scale <= 9_u8 && -MAX_DECIMAL4 <= u <= MAX_DECIMAL4
           write_primitive_header(io, PrimitiveType::Decimal4)
           io.write_byte(dec.scale)
           write_le(io, u.to_i32)
-        elsif dec.scale <= 18_u8 && u >= Int64::MIN && u <= Int64::MAX
+        elsif dec.scale <= 18_u8 && -MAX_DECIMAL8 <= u <= MAX_DECIMAL8
           write_primitive_header(io, PrimitiveType::Decimal8)
           io.write_byte(dec.scale)
           write_le(io, u.to_i64)
         else
+          unless -MAX_DECIMAL16 <= u <= MAX_DECIMAL16
+            raise VariantError.new("Decimal #{dec} exceeds the maximum precision of 38 digits")
+          end
           write_primitive_header(io, PrimitiveType::Decimal16)
           io.write_byte(dec.scale)
           lo = (u & 0xFFFF_FFFF_FFFF_FFFF_i128).to_u64!
@@ -723,11 +844,10 @@ module Arrow
     # puts ref.get("id").try(&.as_i64) # => 7
     # ```
     struct FastJsonEncoder
-      private MAX_DEPTH       =         128
-      private INLINE_CAP      =          64
-      private LOCAL_OBJ_CAP   =           8
-      private LOCAL_ARR_CAP   =          16
-      private UNESC_FLAG_MASK = 0x4000_0000
+      private MAX_DEPTH     = 128
+      private INLINE_CAP    =  64
+      private LOCAL_OBJ_CAP =   8
+      private LOCAL_ARR_CAP =  16
 
       private POW10 = StaticArray[
         1.0,
@@ -745,6 +865,7 @@ module Arrow
         Str    = 5
         Array  = 6
         Object = 7
+        BigInt = 8
       end
 
       private struct JNode
@@ -753,6 +874,7 @@ module Arrow
         property b : Int32
         property val : Int64
         property enc_size : Int32
+        # Size of the members of a container, or 1 for a string in `@unescaped`.
         property aux : Int32
 
         def initialize(
@@ -786,13 +908,15 @@ module Arrow
       # Encodes raw UTF-8 JSON bytes into Binary Variant v1 `{metadata, value}` buffers.
       #
       # Raises `JSON::ParseException` on malformed JSON input or `VariantError`
-      # if nesting depth exceeds the internal limit.
+      # if the document is nested too deeply or its Variant would exceed 2 GiB.
       def self.encode(json_bytes : Bytes) : {Bytes, Bytes}
         nodes_buf = uninitialized StaticArray(JNode, 64)
         fields_buf = uninitialized StaticArray(JField, 64)
         elems_buf = uninitialized StaticArray(Int32, 64)
         enc = new(json_bytes, nodes_buf.to_unsafe, fields_buf.to_unsafe, elems_buf.to_unsafe)
         enc.run
+      rescue OverflowError
+        raise VariantError.new("The Variant of this JSON document exceeds 2 GiB")
       end
 
       @ptr : Pointer(UInt8)
@@ -956,8 +1080,7 @@ module Arrow
           parse_array
         when '"'.ord.to_u8
           off, slen, is_unesc = parse_string_raw
-          flagged_len = is_unesc ? (slen | UNESC_FLAG_MASK) : slen
-          push_node(JNode.new(JKind::Str, off, flagged_len))
+          push_node(JNode.new(JKind::Str, off, slen, aux: is_unesc ? 1 : 0))
         when 't'.ord.to_u8
           if @pos + 4 <= @len && @ptr[@pos + 1] == 'r'.ord.to_u8 && @ptr[@pos + 2] == 'u'.ord.to_u8 && @ptr[@pos + 3] == 'e'.ord.to_u8
             @pos += 4
@@ -1184,6 +1307,8 @@ module Arrow
                 else
                   raise JSON::ParseException.new("Unpaired high surrogate in JSON string", 1, @pos + 1)
                 end
+              elsif cp >= 0xDC00_u32 && cp <= 0xDFFF_u32
+                raise JSON::ParseException.new("Unpaired low surrogate in JSON string", 1, @pos + 1)
               end
               append_utf8_codepoint(buf, cp)
             else
@@ -1336,6 +1461,10 @@ module Arrow
               return push_node(JNode.new(JKind::Int, val: u.to_i64))
             end
           end
+          # Beyond Int64 a Decimal16 still holds up to 38 digits exactly.
+          if @pos - num_start - (neg ? 1 : 0) <= 38
+            return push_node(JNode.new(JKind::BigInt, num_start, @pos - num_start))
+          end
           f = parse_float_strtod(num_start, @pos)
           return push_node(JNode.new(JKind::Float, val: f.unsafe_as(Int64)))
         end
@@ -1352,14 +1481,20 @@ module Arrow
 
       private def parse_float_strtod(start : Int32, finish : Int32) : Float64
         n = finish - start
-        if n < 64
-          buf = uninitialized StaticArray(UInt8, 64)
-          buf.to_unsafe.copy_from(@ptr + start, n)
-          buf.to_unsafe[n] = 0_u8
-          LibC.strtod(buf.to_unsafe.as(LibC::Char*), nil)
-        else
-          String.new(Bytes.new(@ptr + start, n)).to_f64
-        end
+        value = if n < 64
+                  buf = uninitialized StaticArray(UInt8, 64)
+                  buf.to_unsafe.copy_from(@ptr + start, n)
+                  buf.to_unsafe[n] = 0_u8
+                  LibC.strtod(buf.to_unsafe.as(LibC::Char*), nil)
+                else
+                  LibC.strtod(String.new(Bytes.new(@ptr + start, n)), nil)
+                end
+        raise VariantError.new("JSON number is outside the Float64 range") unless value.finite?
+        value
+      end
+
+      private def parse_big_int(start : Int32, length : Int32) : Int128
+        String.new(Bytes.new(@ptr + start, length)).to_i128
       end
 
       @[AlwaysInline]
@@ -1523,8 +1658,10 @@ module Arrow
                             end
           when JKind::Float
             node.enc_size = 9
+          when JKind::BigInt
+            node.enc_size = 18
           when JKind::Str
-            slen = node.b & ~UNESC_FLAG_MASK
+            slen = node.b
             node.enc_size = slen <= VariantEncoder::SHORT_STRING_MAX_BYTES ? (1 + slen) : (5 + slen)
           when JKind::Array
             start = node.a
@@ -1647,10 +1784,14 @@ module Arrow
           p[0] = (PrimitiveType::Double.value << 2) | BasicType::Primitive.value
           IO::ByteFormat::LittleEndian.encode(node.val, Bytes.new(p + 1, 8))
           p + 9
+        when JKind::BigInt
+          p[0] = (PrimitiveType::Decimal16.value << 2) | BasicType::Primitive.value
+          p[1] = 0_u8
+          IO::ByteFormat::LittleEndian.encode(parse_big_int(node.a, node.b), Bytes.new(p + 2, 16))
+          p + 18
         when JKind::Str
-          is_unesc = (node.b & UNESC_FLAG_MASK) != 0
-          slen = node.b & ~UNESC_FLAG_MASK
-          src = is_unesc ? (unesc_ptr + node.a) : (@ptr + node.a)
+          slen = node.b
+          src = node.aux == 1 ? (unesc_ptr + node.a) : (@ptr + node.a)
           if slen <= VariantEncoder::SHORT_STRING_MAX_BYTES
             p[0] = ((slen.to_u8) << 2) | BasicType::ShortString.value
             p += 1

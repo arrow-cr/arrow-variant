@@ -54,10 +54,11 @@ module Arrow
       # Raises `VariantError` if the slice bounds are empty or out of range.
       def initialize(
         @metadata : VariantMetadata,
-        @value : Bytes,
+        value : Bytes,
         @offset : Int32 = 0,
-        @end_offset : Int32 = @value.size,
+        @end_offset : Int32 = value.size,
       )
+        @value = value
         if @offset < 0 || @end_offset > @value.size || @offset >= @end_offset
           raise VariantError.new("Invalid VariantRef slice [#{@offset}, #{@end_offset}) for buffer size #{@value.size}")
         end
@@ -105,11 +106,15 @@ module Arrow
           when PrimitiveType::Double.value                                         then VariantType::Float64
           when PrimitiveType::Decimal4.value, PrimitiveType::Decimal8.value, PrimitiveType::Decimal16.value
             VariantType::Decimal
-          when PrimitiveType::Date.value         then VariantType::Date
-          when PrimitiveType::Timestamp.value    then VariantType::Timestamp
-          when PrimitiveType::TimestampNTZ.value then VariantType::TimestampNTZ
-          when PrimitiveType::Binary.value       then VariantType::Binary
-          when PrimitiveType::String.value       then VariantType::String
+          when PrimitiveType::Date.value              then VariantType::Date
+          when PrimitiveType::Timestamp.value         then VariantType::Timestamp
+          when PrimitiveType::TimestampNTZ.value      then VariantType::TimestampNTZ
+          when PrimitiveType::Binary.value            then VariantType::Binary
+          when PrimitiveType::String.value            then VariantType::String
+          when PrimitiveType::Time.value              then VariantType::Time
+          when PrimitiveType::TimestampNanos.value    then VariantType::TimestampNanos
+          when PrimitiveType::TimestampNTZNanos.value then VariantType::TimestampNTZNanos
+          when PrimitiveType::UUID.value              then VariantType::UUID
           else
             raise VariantError.new("Unsupported Variant primitive type ID: #{value_header}")
           end
@@ -181,6 +186,13 @@ module Arrow
         end
       end
 
+      # Returns the `Float32` value if this is a single-precision float, or `nil` otherwise.
+      def as_f32 : Float32?
+        return nil unless basic_type.primitive? && value_header == PrimitiveType::Float.value
+        check_bounds(4)
+        IO::ByteFormat::LittleEndian.decode(Float32, @value[@offset + 1, 4])
+      end
+
       # Zero-copy UTF-8 byte slice when this Variant is a ShortString or Long String.
       def as_str_bytes : Bytes?
         case basic_type
@@ -190,10 +202,7 @@ module Arrow
           @value[@offset + 1, len]
         when BasicType::Primitive
           return nil unless value_header == PrimitiveType::String.value
-          check_bounds(4)
-          len = IO::ByteFormat::LittleEndian.decode(UInt32, @value[@offset + 1, 4]).to_i32
-          check_bounds(4 + len)
-          @value[@offset + 5, len]
+          @value[@offset + 5, long_length]
         else
           nil
         end
@@ -211,10 +220,7 @@ module Arrow
       # or `nil` otherwise.
       def as_bytes : Bytes?
         return nil unless basic_type.primitive? && value_header == PrimitiveType::Binary.value
-        check_bounds(4)
-        len = IO::ByteFormat::LittleEndian.decode(UInt32, @value[@offset + 1, 4]).to_i32
-        check_bounds(4 + len)
-        @value[@offset + 5, len]
+        @value[@offset + 5, long_length]
       end
 
       # Returns signed days since `1970-01-01` if this value is a Variant `Date`,
@@ -239,11 +245,36 @@ module Arrow
         IO::ByteFormat::LittleEndian.decode(Int64, @value[@offset + 1, 8])
       end
 
-      # Returns a UTC `Time` if this value is a `Timestamp`, `TimestampNTZ`, or `Date`,
+      # Returns signed nanoseconds since Unix epoch if this value is a Variant
+      # `TimestampNanos` or `TimestampNTZNanos`, or `nil` otherwise.
+      def as_timestamp_ns : Int64?
+        return nil unless basic_type.primitive?
+        return nil unless value_header == PrimitiveType::TimestampNanos.value || value_header == PrimitiveType::TimestampNTZNanos.value
+        check_bounds(8)
+        IO::ByteFormat::LittleEndian.decode(Int64, @value[@offset + 1, 8])
+      end
+
+      # Returns the time of day if this value is a Variant `Time`, or `nil` otherwise.
+      def as_time_of_day : VariantTime?
+        return nil unless basic_type.primitive? && value_header == PrimitiveType::Time.value
+        check_bounds(8)
+        VariantTime.new(IO::ByteFormat::LittleEndian.decode(Int64, @value[@offset + 1, 8]))
+      end
+
+      # Returns the `UUID` if this value is a Variant `UUID`, or `nil` otherwise.
+      def as_uuid : ::UUID?
+        return nil unless basic_type.primitive? && value_header == PrimitiveType::UUID.value
+        check_bounds(16)
+        ::UUID.new(@value[@offset + 1, 16])
+      end
+
+      # Returns a UTC `Time` if this value is a timestamp of any kind or a `Date`,
       # or `nil` otherwise.
       def as_time : Time?
         if us = as_timestamp_us
           VariantTimestamp.new(us).to_time
+        elsif ns = as_timestamp_ns
+          VariantTimestampNanos.new(ns).to_time
         elsif d = as_date_days
           VariantDate.new(d).to_time
         end
@@ -258,12 +289,12 @@ module Arrow
           check_bounds(5)
           scale = @value[@offset + 1]
           unscaled = IO::ByteFormat::LittleEndian.decode(Int32, @value[@offset + 2, 4]).to_i128
-          VariantDecimal.new(unscaled, scale)
+          VariantRef.decimal(unscaled, scale)
         when PrimitiveType::Decimal8.value
           check_bounds(9)
           scale = @value[@offset + 1]
           unscaled = IO::ByteFormat::LittleEndian.decode(Int64, @value[@offset + 2, 8]).to_i128
-          VariantDecimal.new(unscaled, scale)
+          VariantRef.decimal(unscaled, scale)
         when PrimitiveType::Decimal16.value
           check_bounds(17)
           scale = @value[@offset + 1]
@@ -271,10 +302,16 @@ module Arrow
           hi = IO::ByteFormat::LittleEndian.decode(UInt64, @value[@offset + 10, 8]).to_u128
           combined = (hi << 64) | lo
           unscaled = combined.to_i128!
-          VariantDecimal.new(unscaled, scale)
+          VariantRef.decimal(unscaled, scale)
         else
           nil
         end
+      end
+
+      # :nodoc:
+      def self.decimal(unscaled : Int128, scale : UInt8) : VariantDecimal
+        raise VariantError.new("Variant decimal scale #{scale} exceeds 38") if scale > 38_u8
+        VariantDecimal.new(unscaled, scale)
       end
 
       # Number of fields (for Object) or elements (for Array); 0 for primitives.
@@ -492,10 +529,25 @@ module Arrow
         end
       end
 
+      # Iterates over the `{field_id, VariantRef}` pairs of an Object in sorted field order.
+      protected def each_field_id(& : Int32, VariantRef ->) : Nil
+        num_elements, fid_width, off_width, fids_start, offs_start, vals_start = object_layout
+        num_elements.times do |i|
+          fid = BinaryUtil.read_uint_le(@value, fids_start + i * fid_width, fid_width).to_i32
+          yield fid, object_child_at_offset(offs_start, vals_start, off_width, num_elements, i)
+        end
+      end
+
+      # Returns exactly the bytes that encode this value, without copying them.
+      # They refer to field names in `#metadata`.
+      def value_bytes : Bytes
+        @value[@offset, encoded_byte_size]
+      end
+
       # Extracts this sub-value as a self-contained framed `VariantBlob` without
       # re-parsing nested children.
       def to_blob : Bytes
-        val_slice = @value[@offset, encoded_byte_size]
+        val_slice = value_bytes
         if basic_type.primitive? || basic_type.short_string?
           VariantBlob.pack(VariantMetadata::EMPTY_BYTES, val_slice)
         else
@@ -517,8 +569,11 @@ module Arrow
                   3
                 when PrimitiveType::Int32.value, PrimitiveType::Float.value, PrimitiveType::Date.value
                   5
-                when PrimitiveType::Int64.value, PrimitiveType::Double.value, PrimitiveType::Timestamp.value, PrimitiveType::TimestampNTZ.value
+                when PrimitiveType::Int64.value, PrimitiveType::Double.value, PrimitiveType::Timestamp.value, PrimitiveType::TimestampNTZ.value,
+                     PrimitiveType::Time.value, PrimitiveType::TimestampNanos.value, PrimitiveType::TimestampNTZNanos.value
                   9
+                when PrimitiveType::UUID.value
+                  17
                 when PrimitiveType::Decimal4.value
                   6
                 when PrimitiveType::Decimal8.value
@@ -526,8 +581,7 @@ module Arrow
                 when PrimitiveType::Decimal16.value
                   18
                 when PrimitiveType::Binary.value, PrimitiveType::String.value
-                  check_bounds(4)
-                  5 + IO::ByteFormat::LittleEndian.decode(UInt32, @value[@offset + 1, 4]).to_i32
+                  5 + long_length
                 else
                   raise VariantError.new("Unsupported Variant primitive type ID: #{value_header}")
                 end
@@ -542,36 +596,65 @@ module Arrow
               else
                 raise VariantError.new("Invalid Variant basic type")
               end
-        if len <= 0 || @offset + len > @end_offset
+        if len <= 0 || len > @end_offset - @offset
           raise VariantError.new("Truncated Variant value at offset #{@offset} (need #{len} bytes)")
         end
         len
       end
 
+      # Maximum nesting depth accepted by `#to_value`, `#to_json`, and `#write_json`.
+      MAX_DEPTH = 1_000
+
       # Converts this `VariantRef` into an owned recursive `VariantValue`.
+      #
+      # Raises `VariantError` if the value is malformed or nested deeper than `MAX_DEPTH`.
       def to_value : VariantValue
+        budget = @end_offset - @offset
+        build_value(0, pointerof(budget))
+      end
+
+      # Every node occupies bytes of its own, so visiting more nodes than there
+      # are bytes means that corrupt offsets make children overlap.
+      private def visit(depth : Int32, budget : Pointer(Int32)) : Nil
+        raise VariantError.new("Variant is nested deeper than #{MAX_DEPTH} levels") if depth > MAX_DEPTH
+        header = header_byte
+        budget.value -= 1
+        if header & 0x03_u8 == 1_u8
+          budget.value -= (header >> 2).to_i32
+        elsif header == 0x3c_u8 || header == 0x40_u8 # Binary or long String
+          budget.value -= long_length
+        end
+        raise VariantError.new("Corrupt Variant with overlapping values") if budget.value < 0
+      end
+
+      protected def build_value(depth : Int32, budget : Pointer(Int32)) : VariantValue
+        visit(depth, budget)
         case type
-        when VariantType::Null         then VariantValue.new(nil)
-        when VariantType::Boolean      then VariantValue.new(as_bool.not_nil!)
-        when VariantType::Int8         then VariantValue.new(@value[@offset + 1].to_i8!)
-        when VariantType::Int16        then VariantValue.new(IO::ByteFormat::LittleEndian.decode(Int16, @value[@offset + 1, 2]))
-        when VariantType::Int32        then VariantValue.new(IO::ByteFormat::LittleEndian.decode(Int32, @value[@offset + 1, 4]))
-        when VariantType::Int64        then VariantValue.new(as_i64.not_nil!)
-        when VariantType::Float32      then VariantValue.new(IO::ByteFormat::LittleEndian.decode(Float32, @value[@offset + 1, 4]))
-        when VariantType::Float64      then VariantValue.new(as_f64.not_nil!)
-        when VariantType::Decimal      then VariantValue.new(as_decimal.not_nil!)
-        when VariantType::Date         then VariantValue.new(as_date.not_nil!)
-        when VariantType::Timestamp    then VariantValue.new(VariantTimestamp.new(as_timestamp_us.not_nil!))
-        when VariantType::TimestampNTZ then VariantValue.new(VariantTimestampNTZ.new(as_timestamp_us.not_nil!))
-        when VariantType::Binary       then VariantValue.new(as_bytes.not_nil!.dup)
-        when VariantType::String       then VariantValue.new(as_str.not_nil!)
+        when VariantType::Null              then VariantValue.new(nil)
+        when VariantType::Boolean           then VariantValue.new(as_bool.not_nil!)
+        when VariantType::Int8              then VariantValue.new(as_i64.not_nil!.to_i8)
+        when VariantType::Int16             then VariantValue.new(as_i64.not_nil!.to_i16)
+        when VariantType::Int32             then VariantValue.new(as_i64.not_nil!.to_i32)
+        when VariantType::Int64             then VariantValue.new(as_i64.not_nil!)
+        when VariantType::Float32           then VariantValue.new(as_f32.not_nil!)
+        when VariantType::Float64           then VariantValue.new(as_f64.not_nil!)
+        when VariantType::Decimal           then VariantValue.new(as_decimal.not_nil!)
+        when VariantType::Date              then VariantValue.new(as_date.not_nil!)
+        when VariantType::Timestamp         then VariantValue.new(VariantTimestamp.new(as_timestamp_us.not_nil!))
+        when VariantType::TimestampNTZ      then VariantValue.new(VariantTimestampNTZ.new(as_timestamp_us.not_nil!))
+        when VariantType::Binary            then VariantValue.new(as_bytes.not_nil!.dup)
+        when VariantType::String            then VariantValue.new(as_str.not_nil!)
+        when VariantType::Time              then VariantValue.new(as_time_of_day.not_nil!)
+        when VariantType::TimestampNanos    then VariantValue.new(VariantTimestampNanos.new(as_timestamp_ns.not_nil!))
+        when VariantType::TimestampNTZNanos then VariantValue.new(VariantTimestampNTZNanos.new(as_timestamp_ns.not_nil!))
+        when VariantType::UUID              then VariantValue.new(as_uuid.not_nil!)
         when VariantType::Array
           arr = Array(VariantValue).new(size)
-          each_element { |el| arr << el.to_value }
+          each_element { |el| arr << el.build_value(depth + 1, budget) }
           VariantValue.new(arr)
         when VariantType::Object
           h = Hash(String, VariantValue).new(initial_capacity: size)
-          each_field { |k, v| h[k] = v.to_value }
+          each_field { |k, v| h[k] = v.build_value(depth + 1, budget) }
           VariantValue.new(h)
         else
           VariantValue.new(nil)
@@ -588,6 +671,8 @@ module Arrow
         begin
           writer.write_value(@offset, @end_offset)
           writer.to_string
+        rescue OverflowError
+          raise VariantError.new("The JSON of this Variant exceeds 2 GiB")
         ensure
           writer.release
         end
@@ -600,6 +685,8 @@ module Arrow
         begin
           writer.write_value(@offset, @end_offset)
           io.write(Slice.new(writer.buf, writer.len)) if writer.len > 0
+        rescue OverflowError
+          raise VariantError.new("The JSON of this Variant exceeds 2 GiB")
         ensure
           writer.release
         end
@@ -628,6 +715,8 @@ module Arrow
         @meta_off_size : Int32
         @meta_offs_start : Int32
         @meta_data_start : Int32
+        @depth : Int32 = 0
+        @budget : Int32
 
         def initialize(
           @buf : UInt8*,
@@ -639,6 +728,7 @@ module Arrow
           @on_heap = false
           @non_ascii = 0_u64
           @val_ptr = value.to_unsafe
+          @budget = value.size
           @meta_ptr = metadata.bytes.to_unsafe
           @meta_size = metadata.bytes.size
           @meta_dict_size = metadata.dictionary_size
@@ -773,6 +863,11 @@ module Arrow
         end
 
         @[AlwaysInline]
+        protected def self.read_count(p : UInt8*) : Int32
+          BinaryUtil.check_index(read_u32_le(p)).to_i32!
+        end
+
+        @[AlwaysInline]
         protected def self.read_var_uint_le(p : UInt8*, width : Int32) : UInt32
           case width
           when 1
@@ -782,7 +877,7 @@ module Arrow
           when 3
             p[0].to_u32 | (p[1].to_u32 << 8) | (p[2].to_u32 << 16)
           else
-            read_u32_le(p)
+            BinaryUtil.check_index(read_u32_le(p))
           end
         end
 
@@ -794,7 +889,7 @@ module Arrow
 
         @[NoInline]
         private def grow(needed : Int32) : Nil
-          new_cap = @cap << 1
+          new_cap = @cap > Int32::MAX // 2 ? Int32::MAX : @cap * 2
           new_cap = needed if new_cap < needed
           if @on_heap
             new_buf = LibC.realloc(@buf.as(Void*), LibC::SizeT.new(new_cap)).as(UInt8*)
@@ -1165,12 +1260,28 @@ module Arrow
 
         @[AlwaysInline]
         private def check_bounds(offset : Int32, end_offset : Int32, payload_bytes : Int32) : Nil
-          if offset + 1 + payload_bytes > end_offset
+          if payload_bytes > end_offset - offset - 1
             raise VariantError.new("Truncated Variant value at offset #{offset} (need #{payload_bytes} payload bytes)")
           end
         end
 
+        @[AlwaysInline]
+        private def enter : Nil
+          @depth += 1
+          raise VariantError.new("Variant is nested deeper than #{MAX_DEPTH} levels") if @depth > MAX_DEPTH
+        end
+
+        # Each value occupies bytes of its own, so spending more than the buffer
+        # holds means that corrupt offsets make children overlap.
+        @[AlwaysInline]
+        private def spend(bytes : Int32) : Nil
+          @budget -= bytes
+          raise VariantError.new("Corrupt Variant with overlapping values") if @budget < 0
+        end
+
         def write_value(offset : Int32, end_offset : Int32) : Nil
+          raise VariantError.new("Empty Variant value at offset #{offset}") if offset >= end_offset
+          spend(1)
           val_ptr = @val_ptr
           hb = val_ptr[offset]
           bt = hb & 0x03_u8
@@ -1180,6 +1291,7 @@ module Arrow
           when BasicType::ShortString.value
             slen = vh.to_i32
             check_bounds(offset, end_offset, slen)
+            spend(slen)
             write_json_string(val_ptr + offset + 1, slen)
           when BasicType::Primitive.value
             case vh
@@ -1228,26 +1340,27 @@ module Arrow
               write_f64(VariantJsonWriter.read_f64_le(val_ptr + offset + 1))
             when PrimitiveType::String.value
               check_bounds(offset, end_offset, 4)
-              slen = VariantJsonWriter.read_u32_le(val_ptr + offset + 1).to_i32
-              check_bounds(offset, end_offset, 4 + slen)
+              slen = VariantJsonWriter.read_count(val_ptr + offset + 1)
+              check_bounds(offset + 4, end_offset, slen)
+              spend(slen)
               write_json_string(val_ptr + offset + 5, slen)
             when PrimitiveType::Decimal4.value
               check_bounds(offset, end_offset, 5)
               scale = val_ptr[offset + 1]
               unscaled = VariantJsonWriter.read_i32_le(val_ptr + offset + 2).to_i128
-              write_ascii_literal(VariantDecimal.new(unscaled, scale).to_s)
+              write_ascii_literal(VariantRef.decimal(unscaled, scale).to_s)
             when PrimitiveType::Decimal8.value
               check_bounds(offset, end_offset, 9)
               scale = val_ptr[offset + 1]
               unscaled = VariantJsonWriter.read_i64_le(val_ptr + offset + 2).to_i128
-              write_ascii_literal(VariantDecimal.new(unscaled, scale).to_s)
+              write_ascii_literal(VariantRef.decimal(unscaled, scale).to_s)
             when PrimitiveType::Decimal16.value
               check_bounds(offset, end_offset, 17)
               scale = val_ptr[offset + 1]
               lo = VariantJsonWriter.read_u64_le(val_ptr + offset + 2).to_u128
               hi = VariantJsonWriter.read_u64_le(val_ptr + offset + 10).to_u128
               unscaled = ((hi << 64) | lo).to_i128!
-              write_ascii_literal(VariantDecimal.new(unscaled, scale).to_s)
+              write_ascii_literal(VariantRef.decimal(unscaled, scale).to_s)
             when PrimitiveType::Date.value
               check_bounds(offset, end_offset, 4)
               days = VariantJsonWriter.read_i32_le(val_ptr + offset + 1)
@@ -1262,9 +1375,22 @@ module Arrow
               write_quoted_ascii_string(VariantTimestampNTZ.new(us).to_s)
             when PrimitiveType::Binary.value
               check_bounds(offset, end_offset, 4)
-              blen = VariantJsonWriter.read_u32_le(val_ptr + offset + 1).to_i32
-              check_bounds(offset, end_offset, 4 + blen)
+              blen = VariantJsonWriter.read_count(val_ptr + offset + 1)
+              check_bounds(offset + 4, end_offset, blen)
+              spend(blen)
               write_quoted_ascii_string(Base64.strict_encode(Slice.new(val_ptr + offset + 5, blen)))
+            when PrimitiveType::Time.value
+              check_bounds(offset, end_offset, 8)
+              write_quoted_ascii_string(VariantTime.new(VariantJsonWriter.read_i64_le(val_ptr + offset + 1)).to_s)
+            when PrimitiveType::TimestampNanos.value
+              check_bounds(offset, end_offset, 8)
+              write_quoted_ascii_string(VariantTimestampNanos.new(VariantJsonWriter.read_i64_le(val_ptr + offset + 1)).to_s)
+            when PrimitiveType::TimestampNTZNanos.value
+              check_bounds(offset, end_offset, 8)
+              write_quoted_ascii_string(VariantTimestampNTZNanos.new(VariantJsonWriter.read_i64_le(val_ptr + offset + 1)).to_s)
+            when PrimitiveType::UUID.value
+              check_bounds(offset, end_offset, 16)
+              write_quoted_ascii_string(::UUID.new(Slice.new(val_ptr + offset + 1, 16)).to_s)
             else
               raise VariantError.new("Unsupported Variant primitive type ID: #{vh}")
             end
@@ -1278,7 +1404,7 @@ module Arrow
                              if pos + 4 > end_offset
                                raise VariantError.new("Truncated Variant object header at offset #{offset}")
                              end
-                             n = VariantJsonWriter.read_u32_le(val_ptr + pos).to_i32
+                             n = VariantJsonWriter.read_count(val_ptr + pos)
                              pos += 4
                              n
                            else
@@ -1291,12 +1417,13 @@ module Arrow
                            end
 
             fids_start = pos
-            offs_start = fids_start + num_elements * fid_width
-            vals_start = offs_start + (num_elements + 1) * off_width
-            if vals_start > end_offset
+            if num_elements.to_i64 * fid_width + (num_elements.to_i64 + 1) * off_width > end_offset - pos
               raise VariantError.new("Truncated Variant object header at offset #{offset}")
             end
+            offs_start = fids_start + num_elements * fid_width
+            vals_start = offs_start + (num_elements + 1) * off_width
 
+            enter
             write_byte('{'.ord.to_u8)
 
             if num_elements > 0
@@ -1308,10 +1435,10 @@ module Arrow
                 meta_size = @meta_size
 
                 total_off = val_ptr[offs_start + num_elements].to_i32
-                obj_val_end = vals_start + total_off
-                if obj_val_end > end_offset
+                if total_off > end_offset - vals_start
                   raise VariantError.new("Corrupt Variant object value size #{total_off}")
                 end
+                obj_val_end = vals_start + total_off
 
                 i = 0
                 while i < num_elements
@@ -1321,7 +1448,7 @@ module Arrow
                   end
                   ks = meta_ptr[meta_offs + fid].to_i32
                   ke = meta_ptr[meta_offs + fid + 1].to_i32
-                  if ke < ks || meta_data + ke > meta_size
+                  if ke < ks || ke > meta_size - meta_data
                     raise VariantError.new("Corrupt VariantMetadata string offsets [#{ks}, #{ke})")
                   end
                   write_json_string(meta_ptr + meta_data + ks, ke - ks, prepend_comma: i > 0, append_colon: true)
@@ -1342,10 +1469,10 @@ module Arrow
                 meta_size = @meta_size
 
                 total_off = VariantJsonWriter.read_var_uint_le(val_ptr + offs_start + num_elements * off_width, off_width).to_i32
-                obj_val_end = vals_start + total_off
-                if obj_val_end > end_offset
+                if total_off > end_offset - vals_start
                   raise VariantError.new("Corrupt Variant object value size #{total_off}")
                 end
+                obj_val_end = vals_start + total_off
 
                 i = 0
                 while i < num_elements
@@ -1356,7 +1483,7 @@ module Arrow
                   off_pos = meta_offs + fid * meta_off_size
                   ks = VariantJsonWriter.read_var_uint_le(meta_ptr + off_pos, meta_off_size).to_i32
                   ke = VariantJsonWriter.read_var_uint_le(meta_ptr + off_pos + meta_off_size, meta_off_size).to_i32
-                  if ke < ks || meta_data + ke > meta_size
+                  if ke < ks || ke > meta_size - meta_data
                     raise VariantError.new("Corrupt VariantMetadata string offsets [#{ks}, #{ke})")
                   end
                   write_json_string(meta_ptr + meta_data + ks, ke - ks, prepend_comma: i > 0, append_colon: true)
@@ -1372,6 +1499,7 @@ module Arrow
             end
 
             write_byte('}'.ord.to_u8)
+            @depth -= 1
           else
             # BasicType::Array
             off_width = ((vh & 0x03_u8) + 1).to_i32
@@ -1382,7 +1510,7 @@ module Arrow
                              if pos + 4 > end_offset
                                raise VariantError.new("Truncated Variant array header at offset #{offset}")
                              end
-                             n = VariantJsonWriter.read_u32_le(val_ptr + pos).to_i32
+                             n = VariantJsonWriter.read_count(val_ptr + pos)
                              pos += 4
                              n
                            else
@@ -1395,10 +1523,12 @@ module Arrow
                            end
 
             offs_start = pos
-            vals_start = offs_start + (num_elements + 1) * off_width
-            if vals_start > end_offset
+            if (num_elements.to_i64 + 1) * off_width > end_offset - pos
               raise VariantError.new("Truncated Variant array header at offset #{offset}")
             end
+            vals_start = offs_start + (num_elements + 1) * off_width
+
+            enter
 
             write_byte('['.ord.to_u8)
 
@@ -1409,11 +1539,11 @@ module Arrow
                 while i < num_elements
                   write_byte(','.ord.to_u8) if i > 0
                   next_off = val_ptr[offs_start + i + 1].to_i32
-                  c_start = vals_start + cur_off
-                  c_end = vals_start + next_off
-                  if next_off < cur_off || c_end > end_offset
+                  if next_off < cur_off || next_off > end_offset - vals_start
                     raise VariantError.new("Corrupt Variant child offsets [#{cur_off}, #{next_off})")
                   end
+                  c_start = vals_start + cur_off
+                  c_end = vals_start + next_off
                   write_value(c_start, c_end)
                   cur_off = next_off
                   i += 1
@@ -1424,11 +1554,11 @@ module Arrow
                 while i < num_elements
                   write_byte(','.ord.to_u8) if i > 0
                   next_off = VariantJsonWriter.read_var_uint_le(val_ptr + offs_start + (i + 1) * off_width, off_width).to_i32
-                  c_start = vals_start + cur_off
-                  c_end = vals_start + next_off
-                  if next_off < cur_off || c_end > end_offset
+                  if next_off < cur_off || next_off > end_offset - vals_start
                     raise VariantError.new("Corrupt Variant child offsets [#{cur_off}, #{next_off})")
                   end
+                  c_start = vals_start + cur_off
+                  c_end = vals_start + next_off
                   write_value(c_start, c_end)
                   cur_off = next_off
                   i += 1
@@ -1437,6 +1567,7 @@ module Arrow
             end
 
             write_byte(']'.ord.to_u8)
+            @depth -= 1
           end
         end
       end
@@ -1450,6 +1581,12 @@ module Arrow
       # puts json # => {"k":[1,true]}
       # ```
       def write_json(jb : JSON::Builder) : Nil
+        budget = @end_offset - @offset
+        write_json(jb, 0, pointerof(budget))
+      end
+
+      protected def write_json(jb : JSON::Builder, depth : Int32, budget : Pointer(Int32)) : Nil
+        visit(depth, budget)
         case type
         when VariantType::Null
           jb.null
@@ -1476,14 +1613,22 @@ module Arrow
           jb.string(Base64.strict_encode(as_bytes.not_nil!))
         when VariantType::String
           jb.string(as_str.not_nil!)
+        when VariantType::Time
+          jb.string(as_time_of_day.not_nil!.to_s)
+        when VariantType::TimestampNanos
+          jb.string(VariantTimestampNanos.new(as_timestamp_ns.not_nil!).to_s)
+        when VariantType::TimestampNTZNanos
+          jb.string(VariantTimestampNTZNanos.new(as_timestamp_ns.not_nil!).to_s)
+        when VariantType::UUID
+          jb.string(as_uuid.not_nil!.to_s)
         when VariantType::Array
           jb.array do
-            each_element { |el| el.write_json(jb) }
+            each_element { |el| el.write_json(jb, depth + 1, budget) }
           end
         when VariantType::Object
           jb.object do
             each_field do |k, v|
-              jb.field(k) { v.write_json(jb) }
+              jb.field(k) { v.write_json(jb, depth + 1, budget) }
             end
           end
         end
@@ -1491,9 +1636,20 @@ module Arrow
 
       @[AlwaysInline]
       private def check_bounds(payload_bytes : Int32) : Nil
-        if @offset + 1 + payload_bytes > @end_offset
+        if payload_bytes > @end_offset - @offset - 1
           raise VariantError.new("Truncated Variant value at offset #{@offset} (need #{payload_bytes} payload bytes)")
         end
+      end
+
+      # Validated 4-byte length prefix of a long string or binary value.
+      @[AlwaysInline]
+      private def long_length : Int32
+        check_bounds(4)
+        len = BinaryUtil.read_uint_le(@value, @offset + 1, 4).to_i32
+        if len > @end_offset - @offset - 5
+          raise VariantError.new("Truncated Variant value at offset #{@offset} (need #{len} payload bytes)")
+        end
+        len
       end
 
       @[AlwaysInline]
@@ -1515,11 +1671,11 @@ module Arrow
                        end
 
         fids_start = pos
-        offs_start = fids_start + num_elements * fid_width
-        vals_start = offs_start + (num_elements + 1) * off_width
-        if vals_start > @end_offset
+        if num_elements.to_i64 * fid_width + (num_elements.to_i64 + 1) * off_width > @end_offset - pos
           raise VariantError.new("Truncated Variant object header at offset #{@offset}")
         end
+        offs_start = fids_start + num_elements * fid_width
+        vals_start = offs_start + (num_elements + 1) * off_width
         {num_elements, fid_width, off_width, fids_start, offs_start, vals_start}
       end
 
@@ -1541,10 +1697,10 @@ module Arrow
                        end
 
         offs_start = pos
-        vals_start = offs_start + (num_elements + 1) * off_width
-        if vals_start > @end_offset
+        if (num_elements.to_i64 + 1) * off_width > @end_offset - pos
           raise VariantError.new("Truncated Variant array header at offset #{@offset}")
         end
+        vals_start = offs_start + (num_elements + 1) * off_width
         {num_elements, off_width, offs_start, vals_start}
       end
 
@@ -1558,11 +1714,11 @@ module Arrow
       ) : VariantRef
         s_off = BinaryUtil.read_uint_le(@value, offs_start + idx * off_width, off_width).to_i32
         total_off = BinaryUtil.read_uint_le(@value, offs_start + num_elements * off_width, off_width).to_i32
-        c_start = vals_start + s_off
-        obj_val_end = vals_start + total_off
-        if s_off >= total_off || obj_val_end > @end_offset
+        if s_off >= total_off || total_off > @end_offset - vals_start
           raise VariantError.new("Corrupt Variant child offset #{s_off} (value region size #{total_off})")
         end
+        c_start = vals_start + s_off
+        obj_val_end = vals_start + total_off
         VariantRef.new(@metadata, @value, c_start, obj_val_end)
       end
 
@@ -1570,11 +1726,11 @@ module Arrow
       private def child_at_offset(offs_start : Int32, vals_start : Int32, off_width : Int32, idx : Int32) : VariantRef
         s_off = BinaryUtil.read_uint_le(@value, offs_start + idx * off_width, off_width).to_i32
         e_off = BinaryUtil.read_uint_le(@value, offs_start + (idx + 1) * off_width, off_width).to_i32
-        c_start = vals_start + s_off
-        c_end = vals_start + e_off
-        if e_off < s_off || c_end > @end_offset
+        if e_off < s_off || e_off > @end_offset - vals_start
           raise VariantError.new("Corrupt Variant child offsets [#{s_off}, #{e_off})")
         end
+        c_start = vals_start + s_off
+        c_end = vals_start + e_off
         VariantRef.new(@metadata, @value, c_start, c_end)
       end
     end

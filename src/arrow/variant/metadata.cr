@@ -63,10 +63,17 @@ module Arrow
         when 3
           p[0].to_u32 | (p[1].to_u32 << 8) | (p[2].to_u32 << 16)
         when 4
-          p[0].to_u32 | (p[1].to_u32 << 8) | (p[2].to_u32 << 16) | (p[3].to_u32 << 24)
+          check_index(p[0].to_u32 | (p[1].to_u32 << 8) | (p[2].to_u32 << 16) | (p[3].to_u32 << 24))
         else
           raise VariantError.new("Invalid Variant integer width: #{width}")
         end
+      end
+
+      # Counts, IDs, and offsets beyond `Int32` cannot refer into a `Bytes` buffer.
+      @[AlwaysInline]
+      def check_index(value : UInt32) : UInt32
+        raise VariantError.new("Variant size or offset #{value} exceeds the buffer") if value > Int32::MAX.to_u32!
+        value
       end
 
       @[AlwaysInline]
@@ -274,12 +281,13 @@ module Arrow
         else
           @dictionary_size = BinaryUtil.read_uint_le(@bytes, 1, @offset_size).to_i32
           @offsets_start = 1 + @offset_size
-          @data_start = @offsets_start + (@dictionary_size + 1) * @offset_size
-          if @data_start > sz
+          data_start = @offsets_start.to_i64 + (@dictionary_size.to_i64 + 1) * @offset_size
+          if data_start > sz
             raise VariantError.new("Truncated VariantMetadata offsets table")
           end
+          @data_start = data_start.to_i32
           total_data = BinaryUtil.read_uint_le(@bytes, @offsets_start + @dictionary_size * @offset_size, @offset_size).to_i32
-          if @data_start + total_data > sz
+          if total_data > sz - @data_start
             raise VariantError.new("Truncated VariantMetadata string data")
           end
         end
@@ -304,7 +312,7 @@ module Arrow
         off_pos = @offsets_start + field_id * @offset_size
         s_off = BinaryUtil.read_uint_le(@bytes, off_pos, @offset_size).to_i32
         e_off = BinaryUtil.read_uint_le(@bytes, off_pos + @offset_size, @offset_size).to_i32
-        if e_off < s_off || @data_start + e_off > @bytes.size
+        if e_off < s_off || e_off > @bytes.size - @data_start
           raise VariantError.new("Corrupt VariantMetadata string offsets [#{s_off}, #{e_off})")
         end
         @bytes[@data_start + s_off, e_off - s_off]
@@ -342,6 +350,9 @@ module Arrow
               ks = p[offs_start + mid].to_i32
               ke = p[offs_start + mid + 1].to_i32
               klen = ke - ks
+              if klen < 0 || @data_start + ke > @bytes.size
+                raise VariantError.new("Corrupt VariantMetadata string offsets [#{ks}, #{ke})")
+              end
               kp = data_base + ks
               min_len = klen < tlen ? klen : tlen
               cmp = if min_len > 0

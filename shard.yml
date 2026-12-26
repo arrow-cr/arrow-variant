@@ -1,12 +1,12 @@
 name: arrow-variant
-version: 1.0.0
+version: 1.0.1
 authors:
   - Stephen Belanger
 
 description: |
   Pure-Crystal Parquet / Apache Iceberg v3 Binary Variant encoder, zero-copy
-  VariantRef cursor, fast JSON serializer, and columnar subcolumn shredder
-  with zone-map pruning (`Arrow::Variant`).
+  VariantRef cursor, fast JSON serializer, Parquet Variant Shredding into Arrow
+  arrays, and in-memory subcolumns with zone-map pruning (`Arrow::Variant`).
 
 dependencies:
   arrow-array:
